@@ -29,3 +29,11 @@ const (
 // handledFS is the full set of rights the ruleset governs. Deliberately excludes
 // AccessFSIoctlDev so device ioctls remain unrestricted.
 const handledFS = roSet | roxSet | rwSet | rwxSet
+
+// fileRights are the access rights that apply to a NON-directory path (regular
+// file, device node, socket, fifo). The remaining bits in a set (read_dir,
+// remove_*, make_*, refer) are directory-only: the kernel rejects a rule that
+// grants them on a regular file ("inconsistent access rights ... on a regular
+// file"). For a non-directory we intersect the requested set with this mask.
+const fileRights = landlock.AccessFSSet(
+	ll.AccessFSExecute | ll.AccessFSReadFile | ll.AccessFSWriteFile | ll.AccessFSTruncate)

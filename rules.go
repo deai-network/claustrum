@@ -1,6 +1,10 @@
 package main
 
-import "github.com/landlock-lsm/go-landlock/landlock"
+import (
+	"os"
+
+	"github.com/landlock-lsm/go-landlock/landlock"
+)
 
 // grants holds the path lists for each access mode, as parsed from the CLI.
 type grants struct {
@@ -10,13 +14,29 @@ type grants struct {
 	rwx []string
 }
 
+// effectiveSet returns the access set to grant on path: the full requested set
+// for a directory, or only the file-applicable rights for a non-directory.
+// Directory-only rights (read_dir, remove_*, make_*, refer) on a regular file
+// are rejected by the kernel, so they must be masked off. A path that cannot be
+// stat'd (missing, or unreadable parent) keeps the full set; the rule carries
+// IgnoreIfMissing, so a truly-missing path is dropped at restrict time anyway.
+func effectiveSet(set landlock.AccessFSSet, path string) landlock.AccessFSSet {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return set
+	}
+	return set & fileRights
+}
+
 // buildRules converts grants into Landlock rules. Missing paths are ignored so
-// allowlisting an optional path never hard-fails.
+// allowlisting an optional path never hard-fails. Non-directory paths get only
+// the file-applicable subset of their mode's rights (directory-only rights on a
+// regular file are a kernel error).
 func buildRules(g grants) []landlock.Rule {
 	var rules []landlock.Rule
 	add := func(set landlock.AccessFSSet, paths []string) {
 		for _, p := range paths {
-			rules = append(rules, landlock.PathAccess(set, p).IgnoreIfMissing())
+			rules = append(rules, landlock.PathAccess(effectiveSet(set, p), p).IgnoreIfMissing())
 		}
 	}
 	add(roSet, g.ro)
