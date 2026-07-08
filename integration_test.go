@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -60,6 +61,39 @@ func TestEnforcementDeniesOutsideAllowlist(t *testing.T) {
 	// denied read -> non-zero (cat cannot open it)
 	if err := exec.Command(bin, mkArgs(secret)...).Run(); err == nil {
 		t.Fatalf("reading secret outside allowlist should fail, but succeeded")
+	}
+}
+
+func TestExecDeniedNamesThePath(t *testing.T) {
+	requireLandlock(t)
+	bin := buildBinary(t)
+
+	// A runnable binary whose OWN directory is NOT granted: Landlock denies the
+	// execve. claustrum must NAME the offending path (a bare "permission denied"
+	// gives the operator no clue which path to grant).
+	toolDir := t.TempDir()
+	tool := filepath.Join(toolDir, "mytool")
+	b, err := os.ReadFile("/bin/echo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tool, b, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grant the system dirs (loader + libs) but NOT toolDir.
+	args := []string{
+		"--rox", "/usr", "--rox", "/bin", "--rox", "/lib", "--rox", "/lib64",
+		"--best-effort",
+		"--", tool, "hi",
+	}
+	out, err := exec.Command(bin, args...).CombinedOutput()
+	ee, ok := err.(*exec.ExitError)
+	if !ok || ee.ExitCode() != exitExecFail {
+		t.Fatalf("expected exec-fail exit %d, got %v (out=%s)", exitExecFail, err, out)
+	}
+	if !strings.Contains(string(out), tool) {
+		t.Fatalf("error must name the offending path %q, got: %s", tool, out)
 	}
 }
 
