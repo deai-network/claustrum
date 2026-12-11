@@ -23,7 +23,8 @@ func usage(w *os.File) {
 
 Usage:
   claustrum [--ro P]... [--rox P]... [--rw P]... [--rwx P]... \
-            [--best-effort] [--abi-min N] -- CMD [ARGS...]
+            [--best-effort] [--abi-min N] [--scope-signals[=MODE]] -- CMD [ARGS...]
+  claustrum --no-fs --scope-signals[=MODE] -- CMD [ARGS...]
 
 Grants (repeatable):
   --ro   PATH   read-only
@@ -34,10 +35,19 @@ Grants (repeatable):
 Options:
   --best-effort   degrade on older kernels instead of failing
   --abi-min N     require Landlock ABI >= N, else exit %d without running CMD
+  --scope-signals[=best-effort|strict]
+                  also confine signals: CMD cannot signal processes outside its
+                  Landlock domain (needs ABI 6, Linux 6.12+). A bare flag means
+                  best-effort: on an older kernel print a note to stderr and run
+                  CMD anyway. strict: exit %d without running CMD instead.
+                  Independent of --best-effort, which governs path rules only.
+                  Abstract unix sockets are not scoped.
+  --no-fs         apply no path rules (only the signal scope); needs
+                  --scope-signals and no grants
   --version       print version and exit
 
 Anything not granted is denied (EACCES). Network is not restricted.
-`, version, exitNoLandlock)
+`, version, exitNoLandlock, exitNoLandlock)
 }
 
 func main() {
@@ -48,7 +58,8 @@ func run(argv []string) int {
 	fs := flag.NewFlagSet("claustrum", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var g grants
-	var bestEffort, showVersion bool
+	var bestEffort, showVersion, noFS bool
+	var scope scopeMode
 	var abiMin int
 	fs.Var((*stringSlice)(&g.ro), "ro", "read-only path (repeatable)")
 	fs.Var((*stringSlice)(&g.rox), "rox", "read+exec path (repeatable)")
@@ -56,6 +67,8 @@ func run(argv []string) int {
 	fs.Var((*stringSlice)(&g.rwx), "rwx", "read+write+exec path (repeatable)")
 	fs.BoolVar(&bestEffort, "best-effort", false, "degrade on older kernels")
 	fs.IntVar(&abiMin, "abi-min", 0, "minimum required Landlock ABI")
+	fs.Var((*scopeFlag)(&scope), "scope-signals", "confine signals to the Landlock domain (best-effort|strict)")
+	fs.BoolVar(&noFS, "no-fs", false, "apply no path rules (only the scope)")
 	fs.BoolVar(&showVersion, "version", false, "print version and exit")
 	fs.Usage = func() { usage(os.Stderr) }
 
@@ -72,20 +85,40 @@ func run(argv []string) int {
 		return exitUsage
 	}
 
+	if noFS && (scope == scopeOff || len(g.ro)+len(g.rox)+len(g.rw)+len(g.rwx) > 0) {
+		fmt.Fprintln(os.Stderr, "claustrum: --no-fs needs --scope-signals and cannot be combined with path grants")
+		return exitUsage
+	}
+
 	// Enforce the ABI floor / availability before doing anything else.
 	have := kernelABI()
 	if abiMin > 0 && !abiMeetsFloor(have, abiMin) {
 		fmt.Fprintf(os.Stderr, "claustrum: Landlock ABI %d < required %d; refusing to run unsandboxed\n", have, abiMin)
 		return exitNoLandlock
 	}
-	if have < 1 {
+	if have < 1 && !noFS {
 		fmt.Fprintln(os.Stderr, "claustrum: Landlock unavailable; refusing to run unsandboxed")
 		return exitNoLandlock
 	}
 
-	if err := applySandbox(buildRules(g), bestEffort); err != nil {
-		fmt.Fprintf(os.Stderr, "claustrum: applying sandbox: %v\n", err)
-		return exitNoLandlock
+	// Decide on the signal scope before restricting anything, so strict can
+	// refuse without side effects.
+	applyScopeNow, code := planScope(scope, scopeABI(), os.Stderr)
+	if code != 0 {
+		return code
+	}
+
+	if !noFS {
+		if err := applySandbox(buildRules(g), bestEffort); err != nil {
+			fmt.Fprintf(os.Stderr, "claustrum: applying sandbox: %v\n", err)
+			return exitNoLandlock
+		}
+	}
+	if applyScopeNow {
+		if err := applyScope(); err != nil {
+			fmt.Fprintf(os.Stderr, "claustrum: scoping signals: %v\n", err)
+			return exitNoLandlock
+		}
 	}
 
 	code, err := execCommand(cmd)

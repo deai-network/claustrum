@@ -11,7 +11,8 @@ Unprivileged — no root, no containers, no namespaces.
 ## Usage
 
     claustrum [--ro P]... [--rox P]... [--rw P]... [--rwx P]... \
-              [--best-effort] [--abi-min N] -- CMD [ARGS...]
+              [--best-effort] [--abi-min N] [--scope-signals[=MODE]] -- CMD [ARGS...]
+    claustrum --no-fs --scope-signals[=MODE] -- CMD [ARGS...]
 
 | Flag | Grants |
 |------|--------|
@@ -23,6 +24,21 @@ Unprivileged — no root, no containers, no namespaces.
 `--best-effort` degrades on older kernels instead of failing. `--abi-min N`
 refuses to run unless the kernel's Landlock ABI is at least `N`. Anything not
 granted is denied (`EACCES`). Network is not restricted.
+
+### Signal scoping
+
+`--scope-signals[=best-effort|strict]` also confines signals (Landlock ABI 6,
+Linux 6.12+): the command and its descendants can signal only processes in
+their own Landlock domain, so `kill` on any other process of the same user
+fails with `EPERM`. A bare `--scope-signals` means `best-effort`. On a kernel
+without scoping, `best-effort` prints
+`claustrum: signal scoping unavailable (Landlock ABI N < 6); continuing without it`
+to stderr and runs the command; `strict` exits 3 without running it. The mode is
+independent of `--best-effort`, which governs the path rules only. Abstract unix
+sockets are not scoped.
+
+`--no-fs` applies no path rules, so only the signal scope takes effect; it
+needs `--scope-signals` and cannot be combined with grants.
 
 ## Build
 
