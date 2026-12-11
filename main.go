@@ -41,7 +41,8 @@ Options:
                   best-effort: on an older kernel print a note to stderr and run
                   CMD anyway. strict: exit %d without running CMD instead.
                   Independent of --best-effort, which governs path rules only.
-                  Abstract unix sockets are not scoped.
+                  The value needs "=" (--scope-signals=strict); a repeated flag
+                  takes the strictest value. Abstract unix sockets are not scoped.
   --no-fs         apply no path rules (only the signal scope); needs
                   --scope-signals and no grants
   --version       print version and exit
@@ -72,6 +73,10 @@ func run(argv []string) int {
 	fs.BoolVar(&showVersion, "version", false, "print version and exit")
 	fs.Usage = func() { usage(os.Stderr) }
 
+	if err := rejectScopeTrue(argv); err != nil {
+		fmt.Fprintf(os.Stderr, "claustrum: %v\n", err)
+		return exitUsage
+	}
 	if err := fs.Parse(argv); err != nil {
 		return exitUsage
 	}
@@ -103,7 +108,8 @@ func run(argv []string) int {
 
 	// Decide on the signal scope before restricting anything, so strict can
 	// refuse without side effects.
-	applyScopeNow, code := planScope(scope, scopeABI(), os.Stderr)
+	scopeABIv, scopeUnfixed := scopeABI()
+	applyScopeNow, code := planScope(scope, scopeABIv, scopeUnfixed, os.Stderr)
 	if code != 0 {
 		return code
 	}

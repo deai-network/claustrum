@@ -34,7 +34,10 @@ fails with `EPERM`. A bare `--scope-signals` means `best-effort`. On a kernel
 without scoping, `best-effort` prints
 `claustrum: signal scoping unavailable (Landlock ABI N < 6); continuing without it`
 to stderr and runs the command; `strict` exits 3 without running it. The mode is
-independent of `--best-effort`, which governs the path rules only. Abstract unix
+independent of `--best-effort`, which governs the path rules only. The value
+needs `=` (`--scope-signals=strict`; with a space, `strict` would be taken as the
+command and the flag stays best-effort); a repeated flag takes the strictest
+value; `=true` is refused. Abstract unix
 sockets are not scoped.
 
 `--no-fs` applies no path rules, so only the signal scope takes effect; it
