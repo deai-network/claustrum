@@ -11,6 +11,12 @@ import (
 // buildBinary compiles claustrum once for the integration tests.
 func buildBinary(t *testing.T) string {
 	t.Helper()
+	// CLAUSTRUM_TEST_BIN runs the tests against a prebuilt binary: needed where
+	// the test runs outside the build host's own Landlock domain (a container),
+	// since a nested domain inherits the outer one's restrictions.
+	if b := os.Getenv("CLAUSTRUM_TEST_BIN"); b != "" {
+		return b
+	}
 	bin := filepath.Join(t.TempDir(), "claustrum")
 	out, err := exec.Command("go", "build", "-o", bin, ".").CombinedOutput()
 	if err != nil {

@@ -22,15 +22,27 @@ func kernelABI() int {
 }
 
 // applySandbox restricts the current process to the given rules. With bestEffort,
-// rights unsupported by the kernel are masked off instead of failing.
-func applySandbox(rules []landlock.Rule, bestEffort bool) error {
-	cfg, err := landlock.NewConfig(handledFS)
+// rights unsupported by the kernel are masked off instead of failing. With
+// scopeSignals, the signal scope goes into the same ruleset as the path rules:
+// one Landlock layer. A second layer handling no filesystem rights would make
+// the kernel refuse every rename and hard link between two directories (EXDEV),
+// since such a layer does not handle the "refer" right (claustrum v0.2.0's bug).
+// The caller decides beforehand (planScope) that the kernel supports the scope.
+func applySandbox(rules []landlock.Rule, bestEffort, scopeSignals bool) error {
+	args := []any{handledFS}
+	if scopeSignals {
+		args = append(args, landlock.ScopedSet(ll.ScopeSignal))
+	}
+	cfg, err := landlock.NewConfig(args...)
 	if err != nil {
 		return err
 	}
 	c := *cfg
 	if bestEffort {
 		c = c.BestEffort()
+	}
+	if scopeSignals {
+		return c.Restrict(rules...)
 	}
 	return c.RestrictPaths(rules...)
 }

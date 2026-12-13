@@ -231,3 +231,32 @@ func TestStrictRefusalWithGrants(t *testing.T) {
 		t.Fatal("command ran despite strict refusal")
 	}
 }
+
+// Regression (v0.2.0): the signal scope was a second Landlock layer that handled
+// no filesystem rights, and the kernel then refuses every rename or hard link
+// between two directories (EXDEV), even inside a writable grant. corepack, pip's
+// editable installs and `git mv` broke under every wrapped agent.
+func TestGrantsPlusScopeKeepCrossDirectoryRenameAndLink(t *testing.T) {
+	requireScoping(t)
+	bin := buildBinary(t)
+	tmp := t.TempDir()
+	for _, d := range []string{"a", "b"} {
+		if err := os.MkdirAll(filepath.Join(tmp, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, mode := range []string{"--scope-signals=best-effort", "--scope-signals=strict"} {
+		wrap := []string{"--best-effort", "--abi-min", "1",
+			"--rox", "/usr", "--rox", "/bin", "--rox", "/lib", "--rox", "/lib64",
+			"--rw", tmp, mode, "--"}
+		// A hard link between two directories needs the same Landlock "refer"
+		// right a rename does, and unlike coreutils mv it has no copy fallback.
+		script := `set -e
+: > "$1/a/f"; ln "$1/a/f" "$1/b/l"
+rm -f "$1/a/f" "$1/b/l"`
+		out, err := exec.Command(bin, append(wrap, "sh", "-c", script, "sh", tmp)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: cross-directory link/rename inside a grant failed: %v %s", mode, err, out)
+		}
+	}
+}

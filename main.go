@@ -114,13 +114,14 @@ func run(argv []string) int {
 		return code
 	}
 
+	// The path rules and the signal scope are one Landlock layer (applySandbox):
+	// a separate scope layer breaks renames between directories.
 	if !noFS {
-		if err := applySandbox(buildRules(g), bestEffort); err != nil {
+		if err := applySandbox(buildRules(g), bestEffort, applyScopeNow); err != nil {
 			fmt.Fprintf(os.Stderr, "claustrum: applying sandbox: %v\n", err)
 			return exitNoLandlock
 		}
-	}
-	if applyScopeNow {
+	} else if applyScopeNow {
 		if err := applyScope(); err != nil {
 			fmt.Fprintf(os.Stderr, "claustrum: scoping signals: %v\n", err)
 			return exitNoLandlock
