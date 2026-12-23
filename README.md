@@ -11,8 +11,10 @@ Unprivileged — no root, no containers, no namespaces.
 ## Usage
 
     claustrum [--ro P]... [--rox P]... [--rw P]... [--rwx P]... \
-              [--best-effort] [--abi-min N] [--scope-signals[=MODE]] -- CMD [ARGS...]
-    claustrum --no-fs --scope-signals[=MODE] -- CMD [ARGS...]
+              [--best-effort] [--abi-min N] [--scope-signals[=MODE]] \
+              [--scope-unix[=MODE] [--unix P]...] -- CMD [ARGS...]
+    claustrum --no-fs [--scope-signals[=MODE]] [--scope-unix[=MODE] [--unix P]...] \
+              -- CMD [ARGS...]
 
 | Flag | Grants |
 |------|--------|
@@ -23,7 +25,8 @@ Unprivileged — no root, no containers, no namespaces.
 
 `--best-effort` degrades on older kernels instead of failing. `--abi-min N`
 refuses to run unless the kernel's Landlock ABI is at least `N`. Anything not
-granted is denied (`EACCES`). Network is not restricted.
+granted is denied (`EACCES`). Network is not restricted. The path grants do not
+decide which unix sockets can be connected to; see `--scope-unix`.
 
 ### Signal scoping
 
@@ -37,11 +40,55 @@ to stderr and runs the command; `strict` exits 3 without running it. The mode is
 independent of `--best-effort`, which governs the path rules only. The value
 needs `=` (`--scope-signals=strict`; with a space, `strict` would be taken as the
 command and the flag stays best-effort); a repeated flag takes the strictest
-value; `=true` is refused. Abstract unix
-sockets are not scoped.
+value; `=true` is refused.
 
-`--no-fs` applies no path rules, so only the signal scope takes effect; it
-needs `--scope-signals` and cannot be combined with grants.
+### Unix sockets
+
+A server behind a unix socket (a terminal multiplexer, a key agent, a service
+manager, a container daemon) acts on behalf of whoever connects, outside the
+sandbox. `--scope-unix[=best-effort|strict]` confines such connections: the
+command and its descendants can connect or send to a unix socket only if its
+server is in their own Landlock domain, plus what `--unix` allows. The value is
+written and combined as for `--scope-signals`.
+
+The two kinds of socket depend on different kernels and are reported apart:
+
+| Socket | Needs | Denied with | `best-effort` line on an older kernel |
+|--------|-------|-------------|---------------------------------------|
+| path (a file in the filesystem) | ABI 9, Linux 7.1+ | `EACCES` | `claustrum: unix path socket scoping unavailable (Landlock ABI N < 9); continuing without it` |
+| abstract | ABI 6, Linux 6.12+ | `EPERM` | `claustrum: abstract unix socket scoping unavailable (Landlock ABI N < 6); continuing without it` |
+
+`best-effort` applies what the kernel has and runs the command: **from Linux 6.12
+to 7.0 abstract sockets are confined and path sockets are not.** `strict` needs
+both; otherwise it prints the same lines ending in `refusing to run (strict)` and
+exits 3 without running the command. Neither depends on `--best-effort`.
+
+`--unix PATH` (repeatable) keeps outside path sockets reachable: the socket at
+`PATH`, or every socket under the folder `PATH`.
+
+- `--ro`, `--rw` and the other grants do not do this, and `--unix` grants no
+  file access.
+- Without `--scope-unix`, on a kernel without the path part, or when `PATH` does
+  not exist, it is ignored.
+- A grant holds the file that exists when the command starts. A server that
+  removes and recreates its socket is reachable again only through a `--unix`
+  on its folder.
+- A symlink given as `PATH` grants its target. A symlink *inside* an allowed
+  folder does not open a socket outside it.
+- Moving or hard-linking a file from a folder without `--unix` into one with it
+  fails with `EXDEV`, even within one writable grant, because the file would gain
+  a right. Programs that copy on `EXDEV` (`mv`) still work; a bare `rename` does
+  not. Grant `--unix` on a common parent if files have to move between folders.
+- Abstract sockets cannot be allowed one by one.
+
+Sockets the command already holds open (inherited descriptors), socket pairs and
+network connections, including those to the local host, are not affected.
+
+### No path rules
+
+`--no-fs` applies no path rules, so only the scopes take effect; it needs
+`--scope-signals` or `--scope-unix` and cannot be combined with grants (`--unix`
+is allowed).
 
 ## Build
 
@@ -89,7 +136,7 @@ has a drawback for use as a *pinned, audited* security dependency:
   dependency tree spread across two repositories.
 
 For a boundary you pin, audit, and vendor, the smallest trust surface wins.
-claustrum is **filesystem-only**, a few hundred lines over `go-landlock`, with no
+claustrum is **Landlock-only**, a few hundred lines over `go-landlock`, with no
 other dependencies — readable end-to-end and maintained on its own
 release and audit cadence.
 
