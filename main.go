@@ -23,8 +23,10 @@ func usage(w *os.File) {
 
 Usage:
   claustrum [--ro P]... [--rox P]... [--rw P]... [--rwx P]... \
-            [--best-effort] [--abi-min N] [--scope-signals[=MODE]] -- CMD [ARGS...]
-  claustrum --no-fs --scope-signals[=MODE] -- CMD [ARGS...]
+            [--best-effort] [--abi-min N] [--scope-signals[=MODE]]
+            [--scope-unix[=MODE] [--unix P]...] -- CMD [ARGS...]
+  claustrum --no-fs [--scope-signals[=MODE]] [--scope-unix[=MODE] [--unix P]...]
+            -- CMD [ARGS...]
 
 Grants (repeatable):
   --ro   PATH   read-only
@@ -42,13 +44,23 @@ Options:
                   CMD anyway. strict: exit %d without running CMD instead.
                   Independent of --best-effort, which governs path rules only.
                   The value needs "=" (--scope-signals=strict); a repeated flag
-                  takes the strictest value. Abstract unix sockets are not scoped.
-  --no-fs         apply no path rules (only the signal scope); needs
-                  --scope-signals and no grants
+                  takes the strictest value.
+  --scope-unix[=best-effort|strict]
+                  also confine unix sockets: CMD cannot connect or send to a
+                  server outside its Landlock domain. Path sockets need ABI 9
+                  (Linux 7.1+), abstract sockets ABI 6 (6.12+); each missing
+                  part is reported on its own line. best-effort goes on with
+                  what the kernel has; strict needs both, else exit %d without
+                  running CMD. Values and repeats as for --scope-signals.
+  --unix PATH     a socket, or a folder of sockets, outside the sandbox that
+                  stays reachable under --scope-unix (repeatable; path sockets
+                  only). Ignored without --scope-unix, or if PATH is missing.
+  --no-fs         apply no path rules (only the scopes); needs --scope-signals
+                  or --scope-unix, and no grants
   --version       print version and exit
 
 Anything not granted is denied (EACCES). Network is not restricted.
-`, version, exitNoLandlock, exitNoLandlock)
+`, version, exitNoLandlock, exitNoLandlock, exitNoLandlock)
 }
 
 func main() {
@@ -60,7 +72,7 @@ func run(argv []string) int {
 	fs.SetOutput(os.Stderr)
 	var g grants
 	var bestEffort, showVersion, noFS bool
-	var scope scopeMode
+	var scope, unixScope scopeMode
 	var abiMin int
 	fs.Var((*stringSlice)(&g.ro), "ro", "read-only path (repeatable)")
 	fs.Var((*stringSlice)(&g.rox), "rox", "read+exec path (repeatable)")
@@ -69,7 +81,9 @@ func run(argv []string) int {
 	fs.BoolVar(&bestEffort, "best-effort", false, "degrade on older kernels")
 	fs.IntVar(&abiMin, "abi-min", 0, "minimum required Landlock ABI")
 	fs.Var((*scopeFlag)(&scope), "scope-signals", "confine signals to the Landlock domain (best-effort|strict)")
-	fs.BoolVar(&noFS, "no-fs", false, "apply no path rules (only the scope)")
+	fs.Var((*scopeFlag)(&unixScope), "scope-unix", "confine unix sockets to the Landlock domain (best-effort|strict)")
+	fs.Var((*stringSlice)(&g.unix), "unix", "outside socket or folder of sockets that stays reachable (repeatable)")
+	fs.BoolVar(&noFS, "no-fs", false, "apply no path rules (only the scopes)")
 	fs.BoolVar(&showVersion, "version", false, "print version and exit")
 	fs.Usage = func() { usage(os.Stderr) }
 
@@ -90,8 +104,8 @@ func run(argv []string) int {
 		return exitUsage
 	}
 
-	if noFS && (scope == scopeOff || len(g.ro)+len(g.rox)+len(g.rw)+len(g.rwx) > 0) {
-		fmt.Fprintln(os.Stderr, "claustrum: --no-fs needs --scope-signals and cannot be combined with path grants")
+	if noFS && ((scope == scopeOff && unixScope == scopeOff) || len(g.ro)+len(g.rox)+len(g.rw)+len(g.rwx) > 0) {
+		fmt.Fprintln(os.Stderr, "claustrum: --no-fs needs --scope-signals or --scope-unix and cannot be combined with path grants")
 		return exitUsage
 	}
 
@@ -106,26 +120,33 @@ func run(argv []string) int {
 		return exitNoLandlock
 	}
 
-	// Decide on the signal scope before restricting anything, so strict can
-	// refuse without side effects.
+	// Decide on the scopes before restricting anything, so strict can refuse
+	// without side effects.
 	scopeABIv, scopeUnfixed := scopeABI()
-	applyScopeNow, code := planScope(scope, scopeABIv, scopeUnfixed, os.Stderr)
+	var r restrictions
+	var code int
+	r.signals, code = planScope(scope, scopeABIv, scopeUnfixed, os.Stderr)
 	if code != 0 {
 		return code
 	}
+	r.pathUnix, r.abstractUnix, code = planUnix(unixScope, scopeABIv, scopeUnfixed, os.Stderr)
+	if code != 0 {
+		return code
+	}
+	if !r.pathUnix {
+		g.unix = nil
+	}
 
-	// The path rules and the signal scope are one Landlock layer (applySandbox):
-	// a separate scope layer breaks renames between directories.
+	// The path rules and the scopes are one Landlock layer (applySandbox): a
+	// separate scope layer breaks renames between directories.
 	if !noFS {
-		if err := applySandbox(buildRules(g), bestEffort, applyScopeNow); err != nil {
+		if err := applySandbox(buildRules(g), bestEffort, r); err != nil {
 			fmt.Fprintf(os.Stderr, "claustrum: applying sandbox: %v\n", err)
 			return exitNoLandlock
 		}
-	} else if applyScopeNow {
-		if err := applyScope(); err != nil {
-			fmt.Fprintf(os.Stderr, "claustrum: scoping signals: %v\n", err)
-			return exitNoLandlock
-		}
+	} else if err := applyNoFS(g.unix, r); err != nil {
+		fmt.Fprintf(os.Stderr, "claustrum: applying scopes: %v\n", err)
+		return exitNoLandlock
 	}
 
 	code, err := execCommand(cmd)
