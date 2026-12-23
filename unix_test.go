@@ -555,3 +555,50 @@ func TestNoFsScopeUnixOnAFakedOlderKernelKeepsLinks(t *testing.T) {
 		}
 	}
 }
+
+// No form of --no-fs may refuse a link or rename between directories, whatever
+// the kernel: v0.2.1 did with --scope-signals.
+func TestNoFsKeepsLinksWithAnyScope(t *testing.T) {
+	requireUnixABI(t, 9)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, abi := range []int{11, 9, 8, 6, 5} {
+		for _, scopes := range [][]string{
+			{"--scope-signals"},
+			{"--scope-unix"},
+			{"--scope-signals", "--scope-unix"},
+		} {
+			d := shortDir(t)
+			a, b := mkdir(t, d, "a"), mkdir(t, d, "b")
+			if err := os.WriteFile(a+"/f", nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ops := []string{"link:" + a + "/f>" + b + "/l", "rename:" + b + "/l>" + a + "/l"}
+			var out bytes.Buffer
+			cmd := helperCmd(t, self, append([]string{"--no-fs"}, scopes...), ops)
+			cmd.Env = append(cmd.Env, fakeABIEnv+"="+strconv.Itoa(abi))
+			cmd.Stdout = &out // stderr, the report lines, is tested elsewhere
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("ABI %d %v: %v", abi, scopes, err)
+			}
+			if want := strings.Join(results(ops, "ok", "ok"), "\n") + "\n"; out.String() != want {
+				t.Errorf("ABI %d %v:\ngot:\n%swant:\n%s", abi, scopes, out.String(), want)
+			}
+		}
+	}
+}
+
+// --no-fs without a scope has nothing to apply and is refused.
+func TestNoFsAloneRefused(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "ran")
+	for _, args := range [][]string{{"--no-fs"}, {"--no-fs", "--unix", "/nope"}} {
+		if code := run(append(args, "--", "/bin/touch", marker)); code != exitUsage {
+			t.Errorf("%v: exit=%d want %d", args, code, exitUsage)
+		}
+	}
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("command ran despite refusal")
+	}
+}

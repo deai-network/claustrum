@@ -13,7 +13,8 @@ Conventions for agents working in this repository.
 
 Claustrum is a minimal, single-purpose CLI that confines a command to an explicit
 filesystem allowlist using the Linux Landlock LSM. Scope is deliberately narrow:
-**filesystem allowlist only** — no network rules, no seccomp, no namespaces. Keep
+**Landlock only**: the filesystem allowlist, plus optional confinement of signals
+and unix sockets to the sandbox. No network rules, no seccomp, no namespaces. Keep
 it that way unless a spec explicitly expands scope.
 
 See `docs/` for the current design.
