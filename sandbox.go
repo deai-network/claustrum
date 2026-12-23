@@ -55,14 +55,19 @@ func applySandbox(rules []landlock.Rule, bestEffort bool, r restrictions) error 
 	return restrict(handled, rules, bestEffort, r.scoped())
 }
 
-// applyNoFS applies r without path grants. The path socket right is a filesystem
-// right, so its layer must also handle "refer" and grant it everywhere, or
-// renames and links between directories would fail.
+// applyNoFS applies r without path grants. A layer of scopes alone makes the
+// kernel refuse renames and links between directories, so with --scope-unix the
+// layer also handles "refer" and grants it everywhere. The path socket right,
+// itself a filesystem right, goes into the same layer.
 func applyNoFS(unix []string, r restrictions) error {
-	if r.pathUnix {
+	if r.pathUnix || r.abstractUnix {
 		refer := landlock.AccessFSSet(ll.AccessFSRefer)
+		handled := refer
+		if r.pathUnix {
+			handled |= unixSet
+		}
 		rules := append(buildRules(grants{unix: unix}), landlock.PathAccess(refer, "/"))
-		return restrict(unixSet|refer, rules, false, r.scoped())
+		return restrict(handled, rules, false, r.scoped())
 	}
 	if r.scoped() == 0 {
 		return nil

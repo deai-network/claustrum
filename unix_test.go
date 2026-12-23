@@ -531,3 +531,27 @@ func TestScopeUnixOnAFakedOlderKernel(t *testing.T) {
 		}
 	}
 }
+
+// Under --no-fs, a kernel with the abstract part only must not end up with a
+// layer of scopes alone: such a layer refuses links between directories.
+func TestNoFsScopeUnixOnAFakedOlderKernelKeepsLinks(t *testing.T) {
+	requireUnixABI(t, 9)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, abi := range []int{8, 6} {
+		for _, extra := range [][]string{nil, {"--scope-signals"}} {
+			d := shortDir(t)
+			a, b := mkdir(t, d, "a"), mkdir(t, d, "b")
+			if err := os.WriteFile(a+"/f", nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			ops := []string{"link:" + a + "/f>" + b + "/l", "rename:" + b + "/l>" + a + "/l"}
+			cmd := helperCmd(t, self, append([]string{"--no-fs", "--scope-unix"}, extra...), ops)
+			cmd.Env = append(cmd.Env, fakeABIEnv+"="+strconv.Itoa(abi))
+			check(t, cmd, fmt.Sprintf("claustrum: unix path socket scoping unavailable (Landlock ABI %d < 9); continuing without it\n", abi),
+				results(ops, "ok", "ok")...)
+		}
+	}
+}
