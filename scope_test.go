@@ -72,11 +72,8 @@ func TestPlanScope(t *testing.T) {
 
 // With the ABI seam faked below 6, strict must exit 3 before running anything.
 func TestRunStrictOnOldABIRefuses(t *testing.T) {
-	old := scopeABI
-	scopeABI = func() (int, bool) { return 5, false }
-	defer func() { scopeABI = old }()
 	marker := filepath.Join(t.TempDir(), "ran")
-	code := run([]string{"--no-fs", "--scope-signals=strict", "--", "/bin/touch", marker})
+	code := runClaustrum(t, "5", "--no-fs", "--scope-signals=strict", "--", "/bin/touch", marker)
 	if code != exitNoLandlock {
 		t.Fatalf("exit=%d want %d", code, exitNoLandlock)
 	}
@@ -86,10 +83,10 @@ func TestRunStrictOnOldABIRefuses(t *testing.T) {
 }
 
 func TestNoFsRequiresScopeAndNoGrants(t *testing.T) {
-	if code := run([]string{"--no-fs", "--", "/bin/true"}); code != exitUsage {
+	if code := runClaustrum(t, "real", "--no-fs", "--", "/bin/true"); code != exitUsage {
 		t.Errorf("--no-fs alone: exit=%d want %d", code, exitUsage)
 	}
-	if code := run([]string{"--no-fs", "--scope-signals", "--ro", "/tmp", "--", "/bin/true"}); code != exitUsage {
+	if code := runClaustrum(t, "real", "--no-fs", "--scope-signals", "--ro", "/tmp", "--", "/bin/true"); code != exitUsage {
 		t.Errorf("--no-fs with grants: exit=%d want %d", code, exitUsage)
 	}
 }
@@ -165,7 +162,7 @@ func TestBestEffortOnOldKernelRuns(t *testing.T) {
 
 func TestScopeTrueRefused(t *testing.T) {
 	for _, v := range []string{"true", "false", "1", ""} {
-		if code := run([]string{"--scope-signals=" + v, "--", "/bin/true"}); code != exitUsage {
+		if code := runClaustrum(t, "real", "--scope-signals="+v, "--", "/bin/true"); code != exitUsage {
 			t.Errorf("--scope-signals=%q: exit=%d want %d", v, code, exitUsage)
 		}
 	}
@@ -218,12 +215,9 @@ func TestGrantsPlusScopeBlocksOutsideSignal(t *testing.T) {
 }
 
 func TestStrictRefusalWithGrants(t *testing.T) {
-	old := scopeABI
-	scopeABI = func() (int, bool) { return 5, false }
-	defer func() { scopeABI = old }()
 	marker := filepath.Join(t.TempDir(), "ran")
-	code := run([]string{"--best-effort", "--abi-min", "1", "--rox", "/usr", "--rox", "/bin",
-		"--rw", filepath.Dir(marker), "--scope-signals=strict", "--", "/bin/touch", marker})
+	code := runClaustrum(t, "5", "--best-effort", "--abi-min", "1", "--rox", "/usr", "--rox", "/bin",
+		"--rw", filepath.Dir(marker), "--scope-signals=strict", "--", "/bin/touch", marker)
 	if code != exitNoLandlock {
 		t.Fatalf("exit=%d want %d", code, exitNoLandlock)
 	}

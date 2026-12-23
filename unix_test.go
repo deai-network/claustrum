@@ -17,22 +17,27 @@ import (
 	"testing"
 )
 
-// The test binary doubles as the program inside the sandbox (helperEnv) and, in
-// place of the real binary, as a claustrum that believes it runs on an older
-// kernel (fakeABIEnv).
+// The test binary doubles as the program inside the sandbox (helperEnv) and as
+// claustrum itself (runEnv): "real" for the running kernel, or a number for the
+// Landlock ABI it is to believe it runs on.
+//
+// Tests never call run() in the test process: when it goes through, it execs the
+// command in place of the tests, and "go test" would report ok.
 const (
-	helperEnv  = "CLAUSTRUM_TEST_HELPER"
-	fakeABIEnv = "CLAUSTRUM_TEST_FAKE_ABI"
+	helperEnv = "CLAUSTRUM_TEST_HELPER"
+	runEnv    = "CLAUSTRUM_TEST_RUN"
 )
 
 func TestMain(m *testing.M) {
-	if v := os.Getenv(fakeABIEnv); v != "" {
-		abi, err := strconv.Atoi(v)
-		if err != nil {
-			panic(err)
+	if v := os.Getenv(runEnv); v != "" {
+		if v != "real" {
+			abi, err := strconv.Atoi(v)
+			if err != nil {
+				panic(err)
+			}
+			scopeABI = func() (int, bool) { return abi, false }
 		}
-		os.Unsetenv(fakeABIEnv)
-		scopeABI = func() (int, bool) { return abi, false }
+		os.Unsetenv(runEnv)
 		os.Exit(run(os.Args[1:]))
 	}
 	if os.Getenv(helperEnv) != "" {
@@ -104,6 +109,25 @@ func errnoName(e syscall.Errno) string {
 		return "ECONNREFUSED"
 	}
 	return e.Error()
+}
+
+// runClaustrum calls run(args) in a child process and returns its exit code. abi
+// is as for runEnv.
+func runClaustrum(t *testing.T, abi string, args ...string) int {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(self, args...)
+	cmd.Env = append(os.Environ(), runEnv+"="+abi)
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if err != nil && !errors.As(err, &exit) {
+		t.Fatal(err)
+	}
+	t.Logf("%v: %s", args, out)
+	return cmd.ProcessState.ExitCode()
 }
 
 // shortDir is a temporary directory short enough for a socket path.
@@ -262,7 +286,7 @@ func TestScopeUnixFlagParsing(t *testing.T) {
 
 func TestScopeUnixTrueRefused(t *testing.T) {
 	for _, v := range []string{"true", "false", "1", ""} {
-		if code := run([]string{"--scope-unix=" + v, "--", "/bin/true"}); code != exitUsage {
+		if code := runClaustrum(t, "real", "--scope-unix="+v, "--", "/bin/true"); code != exitUsage {
 			t.Errorf("--scope-unix=%q: exit=%d want %d", v, code, exitUsage)
 		}
 	}
@@ -308,15 +332,12 @@ func TestPlanUnix(t *testing.T) {
 }
 
 func TestStrictUnixOnOldABIRefuses(t *testing.T) {
-	old := scopeABI
-	scopeABI = func() (int, bool) { return 8, false }
-	defer func() { scopeABI = old }()
 	marker := filepath.Join(t.TempDir(), "ran")
 	for _, args := range [][]string{
 		{"--best-effort", "--rox", "/usr", "--rw", filepath.Dir(marker), "--scope-unix=strict"},
 		{"--no-fs", "--scope-unix=strict"},
 	} {
-		if code := run(append(args, "--", "/bin/touch", marker)); code != exitNoLandlock {
+		if code := runClaustrum(t, "8", append(args, "--", "/bin/touch", marker)...); code != exitNoLandlock {
 			t.Fatalf("%v: exit=%d want %d", args, code, exitNoLandlock)
 		}
 		if _, err := os.Stat(marker); err == nil {
@@ -526,7 +547,7 @@ func TestScopeUnixOnAFakedOlderKernel(t *testing.T) {
 		for _, grants := range [][]string{selfGrants(t), selfGrants(t)[1:], {"--no-fs"}} {
 			flags := append(append([]string{}, grants...), "--scope-unix", "--unix", s.dir+"/s")
 			cmd := helperCmd(t, self, flags, s.ops())
-			cmd.Env = append(cmd.Env, fakeABIEnv+"="+strconv.Itoa(c.abi))
+			cmd.Env = append(cmd.Env, runEnv+"="+strconv.Itoa(c.abi))
 			check(t, cmd, c.stderr, results(s.ops(), "ok", "ok", c.abstract)...)
 		}
 	}
@@ -549,7 +570,7 @@ func TestNoFsScopeUnixOnAFakedOlderKernelKeepsLinks(t *testing.T) {
 			}
 			ops := []string{"link:" + a + "/f>" + b + "/l", "rename:" + b + "/l>" + a + "/l"}
 			cmd := helperCmd(t, self, append([]string{"--no-fs", "--scope-unix"}, extra...), ops)
-			cmd.Env = append(cmd.Env, fakeABIEnv+"="+strconv.Itoa(abi))
+			cmd.Env = append(cmd.Env, runEnv+"="+strconv.Itoa(abi))
 			check(t, cmd, fmt.Sprintf("claustrum: unix path socket scoping unavailable (Landlock ABI %d < 9); continuing without it\n", abi),
 				results(ops, "ok", "ok")...)
 		}
@@ -578,7 +599,7 @@ func TestNoFsKeepsLinksWithAnyScope(t *testing.T) {
 			ops := []string{"link:" + a + "/f>" + b + "/l", "rename:" + b + "/l>" + a + "/l"}
 			var out bytes.Buffer
 			cmd := helperCmd(t, self, append([]string{"--no-fs"}, scopes...), ops)
-			cmd.Env = append(cmd.Env, fakeABIEnv+"="+strconv.Itoa(abi))
+			cmd.Env = append(cmd.Env, runEnv+"="+strconv.Itoa(abi))
 			cmd.Stdout = &out // stderr, the report lines, is tested elsewhere
 			if err := cmd.Run(); err != nil {
 				t.Fatalf("ABI %d %v: %v", abi, scopes, err)
@@ -594,7 +615,7 @@ func TestNoFsKeepsLinksWithAnyScope(t *testing.T) {
 func TestNoFsAloneRefused(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "ran")
 	for _, args := range [][]string{{"--no-fs"}, {"--no-fs", "--unix", "/nope"}} {
-		if code := run(append(args, "--", "/bin/touch", marker)); code != exitUsage {
+		if code := runClaustrum(t, "real", append(args, "--", "/bin/touch", marker)...); code != exitUsage {
 			t.Errorf("%v: exit=%d want %d", args, code, exitUsage)
 		}
 	}

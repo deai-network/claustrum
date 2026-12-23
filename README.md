@@ -26,7 +26,8 @@ Unprivileged — no root, no containers, no namespaces.
 `--best-effort` degrades on older kernels instead of failing. `--abi-min N`
 refuses to run unless the kernel's Landlock ABI is at least `N`. Anything not
 granted is denied (`EACCES`). Network is not restricted. The path grants do not
-decide which unix sockets can be connected to; see `--scope-unix`.
+decide which unix sockets can be connected to; see `--scope-unix`. A program that
+lists its own threads (`/proc/<pid>/task`) needs `/proc` granted (`--ro /proc`).
 
 ### Signal scoping
 
@@ -83,6 +84,17 @@ exits 3 without running the command. Neither depends on `--best-effort`.
 
 Sockets the command already holds open (inherited descriptors), socket pairs and
 network connections, including those to the local host, are not affected.
+
+These ways to a socket outside stay open under `--scope-unix`:
+
+- A server the command may reach through `--unix` can hand it an already
+  connected descriptor (`SCM_RIGHTS`).
+- A hard link to an outside socket that already lies in a `--unix` folder when
+  the command starts is reachable. These rules do not let the command make one;
+  an unsandboxed or less confined program can.
+- A symlink given to `--unix` grants whatever it points at when the command
+  starts. Do not pass a path the sandboxed program can repoint before the next
+  launch.
 
 ### No path rules
 
