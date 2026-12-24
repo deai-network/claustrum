@@ -12,9 +12,10 @@ Unprivileged — no root, no containers, no namespaces.
 
     claustrum [--ro P]... [--rox P]... [--rw P]... [--rwx P]... \
               [--best-effort] [--abi-min N] [--scope-signals[=MODE]] \
-              [--scope-unix[=MODE] [--unix P]...] -- CMD [ARGS...]
+              [--scope-unix[=MODE] [--unix P]...] \
+              [--deny-tcp PORT]... [--deny-tcp-mode=MODE] -- CMD [ARGS...]
     claustrum --no-fs [--scope-signals[=MODE]] [--scope-unix[=MODE] [--unix P]...] \
-              -- CMD [ARGS...]
+              [--deny-tcp PORT]... [--deny-tcp-mode=MODE] -- CMD [ARGS...]
 
 | Flag | Grants |
 |------|--------|
@@ -25,8 +26,9 @@ Unprivileged — no root, no containers, no namespaces.
 
 `--best-effort` degrades on older kernels instead of failing. `--abi-min N`
 refuses to run unless the kernel's Landlock ABI is at least `N`. Anything not
-granted is denied (`EACCES`). Network is not restricted. The path grants do not
-decide which unix sockets can be connected to; see `--scope-unix`. A program that
+granted is denied (`EACCES`). The network is not restricted, except by
+`--deny-tcp`. The path grants do not decide which unix sockets can be connected
+to; see `--scope-unix`. A program that
 lists its own threads (`/proc/<pid>/task`) needs `/proc` granted (`--ro /proc`).
 
 ### Signal scoping
@@ -96,11 +98,66 @@ These ways to a socket outside stay open under `--scope-unix`:
   starts. Do not pass a path the sandboxed program can repoint before the next
   launch.
 
+### Denied TCP ports
+
+A service on the machine that asks for no password, a database for instance, is
+open to whatever runs there. `--deny-tcp PORT` (repeatable) keeps the command and
+its descendants from connecting to that TCP port, **on every address**, IPv4 and
+IPv6: the kernel's rules know ports only. Every other port stays free, and so
+does binding and listening, also on a denied port (a server of the command's own
+on such a port cannot be connected to from inside).
+
+It needs Landlock ABI 4 (Linux 6.7+) and seccomp filters on x86-64 or arm64.
+`--deny-tcp-mode=best-effort|strict` says what happens without them; the default
+is `best-effort`. The value is written and combined as for `--scope-signals`, and
+the mode without a `--deny-tcp` is a usage error. Nothing is printed when the
+denial holds. Otherwise, on stderr:
+
+| Missing | `best-effort` | `strict` |
+|---------|---------------|----------|
+| Landlock ABI 4 | `claustrum: TCP port denial unavailable (Landlock ABI N < 4); continuing without it` and nothing is refused | `...; refusing to run (strict)`, exit 3 |
+| seccomp filters | `claustrum: MPTCP, TCP fast open, io_uring and 32-bit calls stay open beside the denied ports (REASON); continuing without closing them`; plain connections are refused | `claustrum: TCP port denial cannot be closed off (REASON); refusing to run (strict)`, exit 3 |
+
+Landlock refuses a plain `connect` with `EACCES`. It does not see the other ways
+to the same server, so a seccomp filter refuses them, **for every port**, with an
+error programs fall back from (nothing is killed):
+
+| Refused | Answer |
+|---------|--------|
+| MPTCP sockets | `EPROTONOSUPPORT` |
+| SMC sockets (they fall back to TCP) | `EAFNOSUPPORT` (`AF_SMC`), `EPROTONOSUPPORT` |
+| TCP fast open: `MSG_FASTOPEN` when sending, `TCP_FASTOPEN_CONNECT` | `EOPNOTSUPP` |
+| `io_uring` (it can connect without the calls above) | `ENOSYS` |
+| x32 calls, and calls by an unknown convention | `ENOSYS` |
+| 32-bit programs: `socketcall`, besides the above | `ENOSYS` |
+
+What programs lose: MPTCP and `io_uring` (Go and Node fall back by themselves; a
+program that insists on either fails), and, for 32-bit x86 programs that make
+their sockets through `socketcall` (Go's do), networking and unix sockets
+altogether. Without `--deny-tcp` there is no filter and no network rule. A
+claustrum inside another and programs with filters of their own work as before.
+
+**Not covered:**
+
+- UDP, and every protocol that is not TCP.
+- A server's **unix socket**. Many databases listen on one too (in `/tmp`, say);
+  see `--scope-unix`, which needs Linux 7.1 for path sockets.
+- A connection made before: a connected socket handed to the command stays
+  usable, and an MPTCP socket handed in unconnected can still be connected.
+- Anything outside that connects for the command: a proxy, a relay, a container
+  daemon.
+
+**Cost.** Landlock has allow rules only, one per port, so denying a port takes
+some 65,500 rules. On the machine it was measured on (Linux 7.3, 32 cores) a
+start took about 85 ms instead of 3 ms, and each sandbox held about 5 MB of
+kernel memory until its last process ended. A claustrum inside with its own
+`--deny-tcp` pays it again. Kernels below Landlock ABI 8 (before Linux 7.0) copy
+the rules once per thread of claustrum while it starts: expect about 0.1 s more.
+
 ### No path rules
 
-`--no-fs` applies no path rules, so only the scopes take effect; it needs
-`--scope-signals` or `--scope-unix` and cannot be combined with grants (`--unix`
-is allowed).
+`--no-fs` applies no path rules; it needs `--scope-signals`, `--scope-unix` or
+`--deny-tcp` and cannot be combined with grants (`--unix` is allowed).
 
 ## Build
 
@@ -148,8 +205,8 @@ has a drawback for use as a *pinned, audited* security dependency:
   dependency tree spread across two repositories.
 
 For a boundary you pin, audit, and vendor, the smallest trust surface wins.
-claustrum is **Landlock-only**, a few hundred lines over `go-landlock`, with no
-other dependencies — readable end-to-end and maintained on its own
+claustrum is Landlock, plus one small seccomp filter for `--deny-tcp`: a few
+hundred lines over `go-landlock`, with no other dependencies — readable end-to-end and maintained on its own
 release and audit cadence.
 
 ## License
