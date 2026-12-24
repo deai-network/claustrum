@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/landlock-lsm/go-landlock/landlock"
 	"golang.org/x/sys/unix"
 )
 
@@ -72,6 +73,7 @@ func (s tcpServers) ways() (ops, refused []string) {
 		{"sendmmsg:" + s.v4, "EOPNOTSUPP"},
 		{"fastopt:" + s.v4, "EOPNOTSUPP"},
 		{"uring:" + s.v4, "ENOSYS"},
+		{"ulp:" + s.v4, "protocol not available"},
 	} {
 		ops, refused = append(ops, w[0]), append(refused, w[1])
 	}
@@ -82,34 +84,32 @@ func TestDenyTCPRefusesEveryWay(t *testing.T) {
 	requireNetRules(t)
 	bin := buildBinary(t)
 	s := startTCP(t)
-	for _, way := range []string{"smc", "smcproto"} {
-		// A kernel without SMC: the refusal is still checked, the control cannot be.
-		if fd, err := unix.Socket(map[string]int{"smc": afSMC, "smcproto": unix.AF_INET}[way], unix.SOCK_STREAM, map[string]int{"smc": 0, "smcproto": ipprotoSMC}[way]); err != nil {
-			t.Logf("control: no %s socket on this kernel: %v", way, err)
-		} else {
+	ops, refused := s.ways()
+	// The control leaves SMC out: asking for such a socket makes the kernel load
+	// its module.
+	var control, open []string
+	for _, op := range ops {
+		want := "ok"
+		switch name, port, _ := strings.Cut(op, ":"); name {
+		case "smc", "smcproto":
+			continue
+		case "child":
+			want = "child says c4:" + port + " ok"
+		case "ulp": // what this kernel answers; no module is loaded for it
+			fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.SetsockoptString(fd, unix.IPPROTO_TCP, unix.TCP_ULP, "smc"); err != nil {
+				want = errnoName(err.(unix.Errno))
+			}
 			unix.Close(fd)
 		}
-	}
-	ops, refused := s.ways()
-	open := make([]string, len(ops))
-	for i, op := range ops {
-		open[i] = "ok"
-		switch name, port, _ := strings.Cut(op, ":"); name {
-		case "child":
-			open[i] = "child says c4:" + port + " ok"
-		case "smc":
-			if _, err := unix.Socket(afSMC, unix.SOCK_STREAM, 0); err != nil {
-				open[i] = errnoName(err.(unix.Errno))
-			}
-		case "smcproto":
-			if _, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, ipprotoSMC); err != nil {
-				open[i] = errnoName(err.(unix.Errno))
-			}
-		}
+		control, open = append(control, op), append(open, want)
 	}
 	grants := selfGrants(t)
 	// Control: every way gets through without the flag.
-	check(t, helperCmd(t, bin, grants, ops), "", results(ops, open...)...)
+	check(t, helperCmd(t, bin, grants, control), "", results(control, open...)...)
 	for _, mode := range []string{"best-effort", "strict"} {
 		flags := append(append(append([]string{}, grants...), s.deny()...), "--deny-tcp-mode="+mode)
 		check(t, helperCmd(t, bin, flags, ops), "", results(ops, refused...)...)
@@ -327,5 +327,23 @@ func TestFilterOnlyWithDenyTCP(t *testing.T) {
 	}
 	if got := filters("--deny-tcp", "1"); got != before+1 {
 		t.Errorf("with --deny-tcp: %d filters, want %d", got, before+1)
+	}
+}
+
+// Every port has its rule but the denied ones, the ends included.
+func TestConnectRules(t *testing.T) {
+	rules := connectRules([]uint16{65534, 1, 6379, 1})
+	allowed := map[landlock.Rule]bool{}
+	for _, r := range rules {
+		allowed[r] = true
+	}
+	if len(rules) != 1<<16-3 || len(allowed) != len(rules) {
+		t.Fatalf("%d rules, %d different", len(rules), len(allowed))
+	}
+	for port := range 1 << 16 {
+		denied := port == 1 || port == 6379 || port == 65534
+		if allowed[landlock.ConnectTCP(uint16(port))] == denied {
+			t.Errorf("port %d: denied %v", port, denied)
+		}
 	}
 }

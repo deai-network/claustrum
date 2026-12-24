@@ -3,6 +3,20 @@ package main
 // The seccomp filter of --deny-tcp. Landlock's TCP rules see connect() on a TCP
 // socket only; the filter refuses the other ways to the same server. It refuses
 // with an errno, so that programs fall back, and never kills.
+//
+// Other ways considered, one by one:
+//   - MPTCP and SMC sockets reach a TCP server: refused.
+//   - TCP_ULP makes a TCP socket an SMC one on many kernels: refused.
+//   - TCP fast open, io_uring, other calling conventions: refused.
+//   - RDS over TCP connects from inside the kernel, to port 16385 only: refused.
+//   - IPV6_ADDRFORM and a reconnect after AF_UNSPEC keep a TCP socket, whose
+//     connect() Landlock checks: left alone.
+//   - TCP_REPAIR needs CAP_NET_ADMIN over the socket's network namespace.
+//   - sockmap and other BPF redirections need privileges to load.
+//   - KCM and NBD take a socket that is already connected.
+//   - AF_RXRPC runs over UDP, TIPC over Ethernet or UDP: not TCP.
+//   - NFS, 9p, CIFS and the like connect from the kernel only for a mount,
+//     which Landlock refuses.
 
 import (
 	"fmt"
@@ -20,6 +34,9 @@ const (
 	sendFastOpen = 0x20000000
 	// TCP_FASTOPEN_CONNECT: the same, set as a socket option.
 	optFastOpenConnect = 30
+	// TCP_ULP: a layer on a TCP socket, chosen by name; "smc" is one. The filter
+	// cannot read the name, so kernel TLS goes too.
+	optULP = 31
 	// x86-64 has a second set of call numbers (x32) with this bit set.
 	x32Bit = 0x40000000
 )
@@ -89,7 +106,8 @@ func (c callNumbers) block() []unix.SockFilter {
 	}
 	on(c.socket,
 		load(offArg(0)),
-		jump(unix.BPF_JEQ, unix.AF_SMC, 0, 1),
+		jump(unix.BPF_JEQ, unix.AF_SMC, 1, 0),
+		jump(unix.BPF_JEQ, unix.AF_RDS, 0, 1),
 		refuse(syscall.EAFNOSUPPORT),
 		jump(unix.BPF_JEQ, unix.AF_INET, 2, 0),
 		jump(unix.BPF_JEQ, unix.AF_INET6, 1, 0),
@@ -114,10 +132,12 @@ func (c callNumbers) block() []unix.SockFilter {
 	fastOpen(c.sendmmsg, 3)
 	on(c.setsockopt,
 		load(offArg(1)),
-		jump(unix.BPF_JEQ, unix.IPPROTO_TCP, 0, 3),
+		jump(unix.BPF_JEQ, unix.IPPROTO_TCP, 0, 5),
 		load(offArg(2)),
 		jump(unix.BPF_JEQ, optFastOpenConnect, 0, 1),
 		refuse(syscall.EOPNOTSUPP),
+		jump(unix.BPF_JEQ, optULP, 0, 1),
+		refuse(syscall.ENOPROTOOPT), // what a kernel without such layers says
 		allow,
 	)
 	// The filter cannot read socketcall's arguments, so all of it is refused.

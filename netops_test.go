@@ -60,6 +60,16 @@ func netOp(name, arg string) error {
 		return connectVia(unix.AF_INET, ipprotoSMC, v4(port))
 	case "sendto", "sendmsg", "sendmmsg", "fastopt":
 		return fastOpen(name, port)
+	case "ulp": // turns a TCP socket into an SMC one where the kernel has that
+		fd, err := unix.Socket(unix.AF_INET, unix.SOCK_STREAM, 0)
+		if err != nil {
+			return err
+		}
+		defer unix.Close(fd)
+		if err := unix.SetsockoptString(fd, unix.IPPROTO_TCP, unix.TCP_ULP, "smc"); err != nil {
+			return err
+		}
+		return unix.Connect(fd, v4(port))
 	case "uring":
 		return uringConnect(port)
 	case "ownfilter": // an allow-all filter, on this and every thread

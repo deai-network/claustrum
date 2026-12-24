@@ -64,13 +64,13 @@ func TestFilterProgram(t *testing.T) {
 	const allow = unix.SECCOMP_RET_ALLOW
 	errno := func(e syscall.Errno) uint32 { return unix.SECCOMP_RET_ERRNO | uint32(e) }
 	type abi struct {
-		arch                                                          uint32
-		socket, connect, sendto, sendmsg, sendmmsg, setsockopt, uring uint32
+		arch                                                                uint32
+		socket, connect, sendto, sendmsg, sendmmsg, setsockopt, uring, send uint32
 	}
-	x86_64 := abi{unix.AUDIT_ARCH_X86_64, 41, 42, 44, 46, 307, 54, 425}
-	i386 := abi{unix.AUDIT_ARCH_I386, 359, 362, 369, 370, 345, 366, 425}
-	aarch64 := abi{unix.AUDIT_ARCH_AARCH64, 198, 203, 206, 211, 269, 208, 425}
-	arm := abi{unix.AUDIT_ARCH_ARM, 281, 283, 290, 296, 374, 294, 425}
+	x86_64 := abi{unix.AUDIT_ARCH_X86_64, 41, 42, 44, 46, 307, 54, 425, 0}
+	i386 := abi{unix.AUDIT_ARCH_I386, 359, 362, 369, 370, 345, 366, 425, 0}
+	aarch64 := abi{unix.AUDIT_ARCH_AARCH64, 198, 203, 206, 211, 269, 208, 425, 0}
+	arm := abi{unix.AUDIT_ARCH_ARM, 281, 283, 290, 296, 374, 294, 425, 289}
 	for goarch, abis := range map[string][]abi{"amd64": {x86_64, i386}, "arm64": {aarch64, arm}} {
 		prog, err := buildFilter(goarch)
 		if err != nil {
@@ -101,6 +101,13 @@ func TestFilterProgram(t *testing.T) {
 			check("sendmsg fast", errno(syscall.EOPNOTSUPP), a.sendmsg, 3, 0, fast)
 			check("sendmmsg", allow, a.sendmmsg, 3, 0, 1, 0)
 			check("sendmmsg fast", errno(syscall.EOPNOTSUPP), a.sendmmsg, 3, 0, 1, fast)
+			if a.send != 0 {
+				check("send", allow, a.send, 3, 0, 1, unix.MSG_NOSIGNAL)
+				check("send fast", errno(syscall.EOPNOTSUPP), a.send, 3, 0, 1, fast)
+			}
+			check("tcp ulp", errno(syscall.ENOPROTOOPT), a.setsockopt, 3, 6, 31)
+			check("socket level 31", allow, a.setsockopt, 3, 1, 31)
+			check("rds", errno(syscall.EAFNOSUPPORT), a.socket, 21, 5, 0)
 			check("fastopen connect", errno(syscall.EOPNOTSUPP), a.setsockopt, 3, 6, 30)
 			check("tcp nodelay", allow, a.setsockopt, 3, 6, 1)
 			check("socket level 30", allow, a.setsockopt, 3, 1, 30)
@@ -185,6 +192,7 @@ func TestDenyTCP32Bit(t *testing.T) {
 import (
 	"fmt"
 	"syscall"
+	"unsafe"
 )
 
 func main() {
@@ -195,6 +203,15 @@ func main() {
 	}
 	_, err := syscall.Socket(2, 1, 0)
 	fmt.Println(err)
+	// setsockopt(TCP_ULP), by its own number and through socketcall.
+	fd, _, _ := syscall.Syscall(359, 2, 1, 0)
+	name := []byte("smc\x00")
+	ptr := uintptr(unsafe.Pointer(&name[0]))
+	_, _, e := syscall.Syscall6(366, fd, 6, 31, ptr, 4, 0)
+	fmt.Println(int(e))
+	args := [5]uintptr{fd, 6, 31, ptr, 4}
+	_, _, e = syscall.Syscall(102, 14, uintptr(unsafe.Pointer(&args)), 0)
+	fmt.Println(int(e))
 }
 `
 	os.WriteFile(dir+"/main.go", []byte(src), 0o644)
@@ -209,12 +226,15 @@ func main() {
 	if errors.Is(err, syscall.ENOEXEC) {
 		t.Skip("this kernel runs no 32-bit programs")
 	}
-	if err != nil || string(control) != "0\n0\n<nil>\n" {
+	// Without the flag the option reaches the kernel: what it answers depends on
+	// the kernel, but not the filter's ENOPROTOOPT or ENOSYS.
+	lines := strings.Split(string(control), "\n")
+	if err != nil || !strings.HasPrefix(string(control), "0\n0\n<nil>\n") || len(lines) != 6 || lines[3] == "92" || lines[4] == "38" {
 		t.Fatalf("control: %q %v", control, err)
 	}
 	bin := buildBinary(t)
 	out, err := exec.Command(bin, "--rox", dir, "--deny-tcp", "1", "--", dir+"/prog").CombinedOutput()
-	if want := "0\n93\nfunction not implemented\n"; err != nil || string(out) != want {
+	if want := "0\n93\nfunction not implemented\n92\n38\n"; err != nil || string(out) != want {
 		t.Fatalf("got %q want %q (%v)", out, want, err)
 	}
 }
