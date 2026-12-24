@@ -126,16 +126,25 @@ error programs fall back from (nothing is killed):
 |---------|--------|
 | MPTCP sockets | `EPROTONOSUPPORT` |
 | SMC sockets (they fall back to TCP) | `EAFNOSUPPORT` (`AF_SMC`), `EPROTONOSUPPORT` |
+| `TCP_ULP`, which on many kernels turns a TCP socket into an SMC one | `ENOPROTOOPT` |
+| RDS sockets (RDS over TCP connects from the kernel) | `EAFNOSUPPORT` |
 | TCP fast open: `MSG_FASTOPEN` when sending, `TCP_FASTOPEN_CONNECT` | `EOPNOTSUPP` |
 | `io_uring` (it can connect without the calls above) | `ENOSYS` |
 | x32 calls, and calls by an unknown convention | `ENOSYS` |
 | 32-bit programs: `socketcall`, besides the above | `ENOSYS` |
 
-What programs lose: MPTCP and `io_uring` (Go and Node fall back by themselves; a
+What programs lose: kernel TLS (the filter cannot read which layer `TCP_ULP`
+asks for; TLS libraries go on in user space), MPTCP and `io_uring` (Go and Node fall back by themselves; a
 program that insists on either fails), and, for 32-bit x86 programs that make
 their sockets through `socketcall` (Go's do), networking and unix sockets
 altogether. Without `--deny-tcp` there is no filter and no network rule. A
 claustrum inside another and programs with filters of their own work as before.
+
+Other ways looked at and left alone: `IPV6_ADDRFORM` and reconnecting after
+`AF_UNSPEC` keep a TCP socket, which Landlock checks; `TCP_REPAIR` needs
+`CAP_NET_ADMIN`; BPF redirections need privileges; KCM and NBD take a socket
+that is already connected; `AF_RXRPC` and TIPC do not use TCP; NFS, 9p or CIFS
+connect from the kernel only for a mount, which Landlock refuses.
 
 **Not covered:**
 
@@ -152,7 +161,9 @@ some 65,500 rules. On the machine it was measured on (Linux 7.3, 32 cores) a
 start took about 85 ms instead of 3 ms, and each sandbox held about 5 MB of
 kernel memory until its last process ended. A claustrum inside with its own
 `--deny-tcp` pays it again. Kernels below Landlock ABI 8 (before Linux 7.0) copy
-the rules once per thread of claustrum while it starts: expect about 0.1 s more.
+the rules once per thread of claustrum while it starts: expect about 0.1 s more,
+and several times the memory for that moment (an estimate, from applying them
+that way on a newer kernel).
 
 ### No path rules
 
