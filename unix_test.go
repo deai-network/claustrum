@@ -30,7 +30,11 @@ const (
 
 func TestMain(m *testing.M) {
 	if v := os.Getenv(runEnv); v != "" {
-		if v != "real" {
+		switch v {
+		case "real":
+		case "noseccomp":
+			seccompProbe = func() error { return errors.New("faked: no seccomp") }
+		default:
 			abi, err := strconv.Atoi(v)
 			if err != nil {
 				panic(err)
@@ -64,6 +68,8 @@ func helper(ops []string) {
 				err = dial("unix", arg)
 				l.Close()
 			}
+		default:
+			err = netOp(name, arg)
 		case "wait": // until the test writes a line
 			fmt.Println("waiting")
 			_, err = stdin.ReadString('\n')
@@ -107,6 +113,14 @@ func errnoName(e syscall.Errno) string {
 		return "EXDEV"
 	case syscall.ECONNREFUSED:
 		return "ECONNREFUSED"
+	case syscall.ENOSYS:
+		return "ENOSYS"
+	case syscall.EPROTONOSUPPORT:
+		return "EPROTONOSUPPORT"
+	case syscall.EAFNOSUPPORT:
+		return "EAFNOSUPPORT"
+	case syscall.EOPNOTSUPP:
+		return "EOPNOTSUPP"
 	}
 	return e.Error()
 }

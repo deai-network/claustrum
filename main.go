@@ -24,9 +24,10 @@ func usage(w *os.File) {
 Usage:
   claustrum [--ro P]... [--rox P]... [--rw P]... [--rwx P]... \
             [--best-effort] [--abi-min N] [--scope-signals[=MODE]]
-            [--scope-unix[=MODE] [--unix P]...] -- CMD [ARGS...]
+            [--scope-unix[=MODE] [--unix P]...]
+            [--deny-tcp PORT]... [--deny-tcp-mode=MODE] -- CMD [ARGS...]
   claustrum --no-fs [--scope-signals[=MODE]] [--scope-unix[=MODE] [--unix P]...]
-            -- CMD [ARGS...]
+            [--deny-tcp PORT]... [--deny-tcp-mode=MODE] -- CMD [ARGS...]
 
 Grants (repeatable):
   --ro   PATH   read-only
@@ -55,12 +56,22 @@ Options:
   --unix PATH     a socket, or a folder of sockets, outside the sandbox that
                   stays reachable under --scope-unix (repeatable; path sockets
                   only). Ignored without --scope-unix, or if PATH is missing.
-  --no-fs         apply no path rules (only the scopes); needs --scope-signals
-                  or --scope-unix, and no grants
+  --deny-tcp PORT
+                  CMD cannot connect to this TCP port, on any address, IPv4 or
+                  IPv6 (repeatable; needs ABI 4, Linux 6.7+). Also refused, for
+                  every port: MPTCP and SMC sockets, TCP fast open, io_uring,
+                  and 32-bit socketcall. Binding, other ports and UDP stay free.
+  --deny-tcp-mode=best-effort|strict
+                  best-effort (the default): on a kernel that cannot, print a
+                  note to stderr and run CMD anyway. strict: exit %d without
+                  running CMD instead. Needs --deny-tcp.
+  --no-fs         apply no path rules; needs --scope-signals, --scope-unix or
+                  --deny-tcp, and no grants
   --version       print version and exit
 
-Anything not granted is denied (EACCES). Network is not restricted.
-`, version, exitNoLandlock, exitNoLandlock, exitNoLandlock)
+Anything not granted is denied (EACCES). The network is not restricted, except
+by --deny-tcp.
+`, version, exitNoLandlock, exitNoLandlock, exitNoLandlock, exitNoLandlock)
 }
 
 func main() {
@@ -72,7 +83,8 @@ func run(argv []string) int {
 	fs.SetOutput(os.Stderr)
 	var g grants
 	var bestEffort, showVersion, noFS bool
-	var scope, unixScope scopeMode
+	var scope, unixScope, denyMode scopeMode
+	var denyPorts portList
 	var abiMin int
 	fs.Var((*stringSlice)(&g.ro), "ro", "read-only path (repeatable)")
 	fs.Var((*stringSlice)(&g.rox), "rox", "read+exec path (repeatable)")
@@ -83,7 +95,9 @@ func run(argv []string) int {
 	fs.Var((*scopeFlag)(&scope), "scope-signals", "confine signals to the Landlock domain (best-effort|strict)")
 	fs.Var((*scopeFlag)(&unixScope), "scope-unix", "confine unix sockets to the Landlock domain (best-effort|strict)")
 	fs.Var((*stringSlice)(&g.unix), "unix", "outside socket or folder of sockets that stays reachable (repeatable)")
-	fs.BoolVar(&noFS, "no-fs", false, "apply no path rules (only the scopes)")
+	fs.Var(&denyPorts, "deny-tcp", "TCP port that cannot be connected to (repeatable)")
+	fs.Var((*scopeFlag)(&denyMode), "deny-tcp-mode", "where --deny-tcp cannot hold (best-effort|strict)")
+	fs.BoolVar(&noFS, "no-fs", false, "apply no path rules")
 	fs.BoolVar(&showVersion, "version", false, "print version and exit")
 	fs.Usage = func() { usage(os.Stderr) }
 
@@ -104,8 +118,17 @@ func run(argv []string) int {
 		return exitUsage
 	}
 
-	if noFS && ((scope == scopeOff && unixScope == scopeOff) || len(g.ro)+len(g.rox)+len(g.rw)+len(g.rwx) > 0) {
-		fmt.Fprintln(os.Stderr, "claustrum: --no-fs needs --scope-signals or --scope-unix and cannot be combined with path grants")
+	if len(denyPorts) == 0 {
+		if denyMode != scopeOff {
+			fmt.Fprintln(os.Stderr, "claustrum: --deny-tcp-mode needs --deny-tcp")
+			return exitUsage
+		}
+	} else if denyMode == scopeOff {
+		denyMode = scopeBestEffort
+	}
+
+	if noFS && ((scope == scopeOff && unixScope == scopeOff && len(denyPorts) == 0) || len(g.ro)+len(g.rox)+len(g.rw)+len(g.rwx) > 0) {
+		fmt.Fprintln(os.Stderr, "claustrum: --no-fs needs --scope-signals, --scope-unix or --deny-tcp and cannot be combined with path grants")
 		return exitUsage
 	}
 
@@ -137,6 +160,14 @@ func run(argv []string) int {
 		g.unix = nil
 	}
 
+	denyRules, filter, code := planDeny(denyMode, scopeABIv, os.Stderr)
+	if code != 0 {
+		return code
+	}
+	if denyRules {
+		r.denyTCP = denyPorts
+	}
+
 	// The path rules and the scopes are one Landlock layer (applySandbox): a
 	// separate scope layer breaks renames between directories.
 	if !noFS {
@@ -147,6 +178,13 @@ func run(argv []string) int {
 	} else if err := applyNoFS(g.unix, r); err != nil {
 		fmt.Fprintf(os.Stderr, "claustrum: applying scopes: %v\n", err)
 		return exitNoLandlock
+	}
+
+	if filter {
+		if err := installFilter(); err != nil {
+			fmt.Fprintf(os.Stderr, "claustrum: closing off the denied ports: %v\n", err)
+			return exitNoLandlock
+		}
 	}
 
 	code, err := execCommand(cmd)

@@ -8,7 +8,7 @@ import (
 	ll "github.com/landlock-lsm/go-landlock/landlock/syscall"
 )
 
-// scopeMode is the mode of --scope-signals and --scope-unix. It is independent of
+// scopeMode is the mode of --scope-signals, --scope-unix and --deny-tcp. It is independent of
 // --best-effort, which governs only the path rules.
 type scopeMode int
 
@@ -75,7 +75,7 @@ func rejectScopeTrue(argv []string) error {
 		if a == "--" {
 			return nil
 		}
-		for _, name := range []string{"scope-signals", "scope-unix"} {
+		for _, name := range []string{"scope-signals", "scope-unix", "deny-tcp-mode"} {
 			for _, p := range []string{"--" + name + "=", "-" + name + "="} {
 				if v, ok := strings.CutPrefix(a, p); ok && v != "best-effort" && v != "strict" {
 					return fmt.Errorf("invalid value %q for --%s (want best-effort or strict)", v, name)

@@ -26,6 +26,9 @@ type restrictions struct {
 	signals      bool // signal scope
 	abstractUnix bool // abstract unix socket scope
 	pathUnix     bool // path socket access right
+	// denyTCP are the ports that cannot be connected to; nil leaves the network
+	// alone.
+	denyTCP []uint16
 }
 
 func (r restrictions) scoped() landlock.ScopedSet {
@@ -45,22 +48,23 @@ func (r restrictions) scoped() landlock.ScopedSet {
 // handling no filesystem rights would make the kernel refuse every rename and
 // hard link between two directories (EXDEV), since such a layer does not handle
 // the "refer" right (claustrum v0.2.0's bug).
-// The caller decides beforehand (planScope, planUnix) that the kernel supports
-// what r asks for.
+// The TCP rules of --deny-tcp are in that one layer too.
+// The caller decides beforehand (planScope, planUnix, planDeny) that the kernel
+// supports what r asks for.
 func applySandbox(rules []landlock.Rule, bestEffort bool, r restrictions) error {
 	handled := handledFS
 	if r.pathUnix {
 		handled |= unixSet
 	}
-	return restrict(handled, rules, bestEffort, r.scoped())
+	return restrict(handled, rules, bestEffort, r)
 }
 
-// applyNoFS applies r without path grants. A layer of scopes alone makes the
-// kernel refuse renames and links between directories, so the layer also handles
+// applyNoFS applies r without path grants. A layer of scopes or TCP rules alone
+// makes the kernel refuse renames and links between directories, so the layer also handles
 // "refer" and grants it everywhere. The path socket right, itself a filesystem
 // right, goes into the same layer.
 func applyNoFS(unix []string, r restrictions) error {
-	if r.scoped() == 0 {
+	if r.scoped() == 0 && r.denyTCP == nil {
 		return nil // the path socket right never comes without a scope
 	}
 	refer := landlock.AccessFSSet(ll.AccessFSRefer)
@@ -69,13 +73,18 @@ func applyNoFS(unix []string, r restrictions) error {
 		handled |= unixSet
 	}
 	rules := append(buildRules(grants{unix: unix}), landlock.PathAccess(refer, "/"))
-	return restrict(handled, rules, false, r.scoped())
+	return restrict(handled, rules, false, r)
 }
 
-func restrict(handled landlock.AccessFSSet, rules []landlock.Rule, bestEffort bool, scoped landlock.ScopedSet) error {
+func restrict(handled landlock.AccessFSSet, rules []landlock.Rule, bestEffort bool, r restrictions) error {
 	args := []any{handled}
+	scoped := r.scoped()
 	if scoped != 0 {
 		args = append(args, scoped)
+	}
+	if r.denyTCP != nil {
+		args = append(args, landlock.AccessNetSet(ll.AccessNetConnectTCP))
+		rules = append(rules, connectRules(r.denyTCP)...)
 	}
 	cfg, err := landlock.NewConfig(args...)
 	if err != nil {
@@ -85,7 +94,7 @@ func restrict(handled landlock.AccessFSSet, rules []landlock.Rule, bestEffort bo
 	if bestEffort {
 		c = c.BestEffort()
 	}
-	if scoped != 0 {
+	if scoped != 0 || r.denyTCP != nil {
 		return c.Restrict(rules...)
 	}
 	return c.RestrictPaths(rules...)
