@@ -15,8 +15,8 @@ package main
 //   - sockmap and other BPF redirections need privileges to load.
 //   - KCM and NBD take a socket that is already connected.
 //   - AF_RXRPC runs over UDP, TIPC over Ethernet or UDP: not TCP.
-//   - NFS, 9p, CIFS and the like connect from the kernel only for a mount,
-//     which Landlock refuses.
+//   - NFS, CIFS and 9p connect from the kernel only for a mount. They cannot be
+//     mounted from a user namespace, so that needs real root.
 
 import (
 	"fmt"

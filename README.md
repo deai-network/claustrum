@@ -143,8 +143,9 @@ claustrum inside another and programs with filters of their own work as before.
 Other ways looked at and left alone: `IPV6_ADDRFORM` and reconnecting after
 `AF_UNSPEC` keep a TCP socket, which Landlock checks; `TCP_REPAIR` needs
 `CAP_NET_ADMIN`; BPF redirections need privileges; KCM and NBD take a socket
-that is already connected; `AF_RXRPC` and TIPC do not use TCP; NFS, 9p or CIFS
-connect from the kernel only for a mount, which Landlock refuses.
+that is already connected; `AF_RXRPC` and TIPC do not use TCP; NFS, CIFS and 9p
+connect from the kernel only for a mount, and they cannot be mounted from a user
+namespace, so that needs real root.
 
 **Not covered:**
 
