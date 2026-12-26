@@ -1,15 +1,24 @@
 package main
 
-// The opener: a process outside the sandbox that opens matching devices. Not
-// built yet.
+// The opener: a process outside the sandbox that opens matching devices for the
+// programs inside. It believes nothing it is told: it decides on what it opened
+// itself. It reads no other process's memory and runs nothing.
 
 import (
+	"crypto/rand"
 	"crypto/subtle"
 	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"net"
 	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -78,6 +87,12 @@ func errnoOf(err error) syscall.Errno {
 
 // maxWorkers is how many requests are worked on at once; connections are not
 // limited.
+const (
+	// openerCommand is the private first argument; openerName what ps shows.
+	openerCommand = "claustrum-opener"
+	openerName    = "claustrum: devices"
+)
+
 const maxWorkers = 32
 
 // sendWait is how long an answer waits for an asker that does not read.
@@ -201,15 +216,211 @@ func confineOpener(dir string) error {
 	)
 }
 
+// maxSocketPath is the longest path a unix socket can be bound to.
+const maxSocketPath = 107
+
+// startWait bounds each wait for a starting opener.
+const startWait = 10 * time.Second
+
+// openerConfig is what a starting opener is told over descriptor 3: a socket
+// that it answers on with "ok" or with why it cannot serve.
+type openerConfig struct {
+	Patterns []openerPattern
+	Socket   string // the path to listen on
+	Secret   secret
+	PID      int // the opener ends when this process has ended
+}
+
+type openerPattern struct {
+	Dir, Name string
+	Write     bool
+}
+
 // startOpener starts an opener for the patterns, with its socket in dir, and
 // returns the value of CLAUSTRUM_DEVICES. It prints nothing: the caller does.
+// The opener serves as long as the calling process lives, whatever program that
+// process becomes.
 func startOpener(ps []devPattern, dir string) (env string, err error) {
-	return "", errors.New("not built yet")
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return "", err
+	}
+	var name [8]byte
+	config := openerConfig{PID: os.Getpid()}
+	if _, err := rand.Read(name[:]); err != nil {
+		return "", err
+	}
+	if _, err := rand.Read(config.Secret[:]); err != nil {
+		return "", err
+	}
+	config.Socket = filepath.Join(dir, "dev-"+hex.EncodeToString(name[:])+".sock")
+	if len(config.Socket) > maxSocketPath {
+		return "", fmt.Errorf("the socket's path is longer than %d bytes: %s", maxSocketPath, config.Socket)
+	}
+	for _, p := range ps {
+		config.Patterns = append(config.Patterns, openerPattern{p.dir, p.name, p.write})
+	}
+	message, err := json.Marshal(config)
+	if err != nil {
+		return "", err
+	}
+
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return "", fmt.Errorf("starting the opener: %w", err)
+	}
+	ours, theirs := os.NewFile(uintptr(pair[0]), "opener"), os.NewFile(uintptr(pair[1]), "opener")
+	defer ours.Close()
+	wait := unix.NsecToTimeval(startWait.Nanoseconds())
+	for _, option := range []int{unix.SO_RCVTIMEO, unix.SO_SNDTIMEO} {
+		if err := unix.SetsockoptTimeval(pair[0], unix.SOL_SOCKET, option, &wait); err != nil {
+			theirs.Close()
+			return "", fmt.Errorf("starting the opener: %w", err)
+		}
+	}
+	first := openerProcess(theirs)
+	err = first.Start()
+	theirs.Close()
+	if err != nil {
+		return "", fmt.Errorf("starting the opener: %w", err)
+	}
+	// It ends as soon as it has started the opener itself. Waited for, so that
+	// the caller is left with no child.
+	if err := first.Wait(); err != nil {
+		return "", fmt.Errorf("starting the opener: %w", err)
+	}
+	if _, err := ours.Write(message); err != nil {
+		return "", fmt.Errorf("starting the opener: %w", err)
+	}
+	if err := unix.Shutdown(pair[0], unix.SHUT_WR); err != nil {
+		return "", fmt.Errorf("starting the opener: %w", err)
+	}
+	reply, err := io.ReadAll(io.LimitReader(ours, 4096))
+	switch {
+	case err != nil:
+		return "", fmt.Errorf("the opener did not answer: %w", err)
+	case len(reply) == 0:
+		return "", errors.New("the opener ended without answering")
+	case string(reply) != openerReady:
+		return "", fmt.Errorf("the opener: %s", reply)
+	}
+	return config.Socket + "#" + hex.EncodeToString(config.Secret[:]), nil
+}
+
+const openerReady = "ok\n"
+
+// openerProcess is claustrum started anew as the opener, with config as its
+// descriptor 3, /dev/null as its standard ones and an empty environment.
+func openerProcess(config *os.File) *exec.Cmd {
+	return &exec.Cmd{
+		Path:       "/proc/self/exe",
+		Args:       []string{openerName, openerCommand},
+		Env:        []string{},
+		Dir:        "/",
+		ExtraFiles: []*os.File{config},
+	}
 }
 
 // openerMain is the process behind the private first argument claustrum-opener;
-// what it needs comes over descriptor 3.
+// what it needs comes over descriptor 3. It runs twice: the first one starts the
+// second in a session of its own and ends, so that the opener is no child of the
+// process that asked for it.
 func openerMain() int {
-	fmt.Fprintln(os.Stderr, "claustrum: claustrum-opener: not built yet")
-	return exitUsage
+	sid, err := unix.Getsid(0)
+	if err != nil {
+		return exitUsage
+	}
+	config := os.NewFile(3, "config")
+	unix.CloseOnExec(3)
+	if sid == os.Getpid() {
+		if err := runOpener(config); err != nil {
+			fmt.Fprint(config, err)
+			return 1
+		}
+		return 0
+	}
+	// What the caller of claustrum had open goes no further than here.
+	err = unix.CloseRange(4, math.MaxUint32, unix.CLOSE_RANGE_CLOEXEC)
+	if err == nil {
+		second := openerProcess(config)
+		second.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		err = second.Start()
+	}
+	if err != nil {
+		fmt.Fprint(config, err)
+		return 1
+	}
+	return 0
+}
+
+// runOpener makes the socket, confines this process and serves until the process
+// named in the config has ended, or until it is told to end.
+func runOpener(config *os.File) error {
+	var c openerConfig
+	if err := json.NewDecoder(config).Decode(&c); err != nil {
+		return err
+	}
+	// Before there is a socket, so that none is left behind.
+	told := make(chan os.Signal, 1)
+	signal.Notify(told, unix.SIGTERM, unix.SIGINT, unix.SIGHUP)
+
+	pidfd, err := unix.PidfdOpen(c.PID, 0)
+	if err != nil {
+		return fmt.Errorf("pidfd_open: %w", err)
+	}
+	probe, err := unix.Openat2(unix.AT_FDCWD, "/dev", &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return fmt.Errorf("openat2: %w", err)
+	}
+	unix.Close(probe)
+
+	unix.Umask(0o177) // the socket is made with mode 0600
+	l, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: c.Socket, Net: "unixpacket"})
+	if err != nil {
+		return err
+	}
+	l.SetUnlinkOnClose(false)
+	var made unix.Stat_t
+	if err := unix.Lstat(c.Socket, &made); err != nil {
+		return err
+	}
+	// Removes the socket, but nothing that took its place. The listener stays
+	// open meanwhile, so the socket's inode number cannot be another file's.
+	defer func() {
+		var now unix.Stat_t
+		if unix.Lstat(c.Socket, &now) == nil && now.Dev == made.Dev && now.Ino == made.Ino {
+			unix.Unlink(c.Socket)
+		}
+	}()
+	if err := confineOpener(filepath.Dir(c.Socket)); err != nil {
+		return fmt.Errorf("confining: %w", err)
+	}
+
+	var ps []devPattern
+	for _, p := range c.Patterns {
+		ps = append(ps, devPattern{dir: p.Dir, name: p.Name, write: p.Write})
+	}
+	go newOpener(ps, c.Secret).serve(l)
+
+	ended := make(chan struct{})
+	go func() {
+		fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+		for {
+			// Any other failure ends the opener too.
+			if _, err := unix.Poll(fds, -1); err != unix.EINTR {
+				close(ended)
+				return
+			}
+		}
+	}()
+	// Whoever asked for the opener is gone if this cannot be written.
+	if _, err := io.WriteString(config, openerReady); err != nil {
+		return nil
+	}
+	config.Close()
+	select {
+	case <-ended:
+	case <-told:
+	}
+	return nil
 }

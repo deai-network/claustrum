@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -243,6 +247,9 @@ func openerAnswer(t *testing.T, c int) (errno syscall.Errno, rest string, fds []
 	t.Helper()
 	b, oob := make([]byte, 1<<16), make([]byte, 1024)
 	n, oobn, _, _, err := unix.Recvmsg(c, b, oob, unix.MSG_CMSG_CLOEXEC)
+	for err == unix.EINTR { // a socket with a timeout is not restarted by itself
+		n, oobn, _, _, err = unix.Recvmsg(c, b, oob, unix.MSG_CMSG_CLOEXEC)
+	}
 	if err == unix.ECONNRESET || (err == nil && n == 0) {
 		return 0, "", nil, true
 	}
@@ -521,5 +528,439 @@ func init() {
 	if dir := os.Getenv("OPENER_TEST_CONFINE"); dir != "" {
 		openerConfineProbe(dir, os.Getenv("OPENER_TEST_OTHER"))
 		os.Exit(0)
+	}
+}
+
+// ---- the opener as a process ----
+
+// The test binary stands for claustrum: it is what startOpener starts anew, and
+// with OPENER_TEST_START it is a launch that starts an opener.
+func init() {
+	if len(os.Args) > 1 && os.Args[1] == openerCommand {
+		os.Exit(openerMain())
+	}
+	if dir := os.Getenv("OPENER_TEST_START"); dir != "" {
+		openerLaunch(dir)
+		os.Exit(0)
+	}
+}
+
+// openerLaunch starts an opener, prints its address, and does what it is told
+// on stdin: "exec" replaces it with another program, as claustrum does.
+func openerLaunch(dir string) {
+	p, err := parseDevPattern("/dev/ful*", true)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	env, err := startOpener([]devPattern{p}, dir)
+	if err != nil {
+		fmt.Println("error:", err)
+		return
+	}
+	fmt.Println(env)
+	var what string
+	fmt.Scanln(&what)
+	if what == "exec" {
+		err = syscall.Exec("/bin/cat", []string{"cat"}, nil)
+		fmt.Println("error:", err)
+	}
+}
+
+type launch struct {
+	cmd    *exec.Cmd
+	in     io.WriteCloser
+	out    *bufio.Reader
+	sock   string
+	secret secret
+	pid    string // the opener's
+}
+
+// startLaunch runs a launch with an opener in dir, and finds the opener.
+func startLaunch(t *testing.T, dir string, extra ...*os.File) *launch {
+	t.Helper()
+	l := &launch{cmd: exec.Command(os.Args[0])}
+	l.cmd.Env = append(os.Environ(), "OPENER_TEST_START="+dir)
+	l.cmd.Stderr = os.Stderr
+	l.cmd.ExtraFiles = extra
+	var err error
+	if l.in, err = l.cmd.StdinPipe(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := l.cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.out = bufio.NewReader(out)
+	before := openerProcesses(t)
+	if err := l.cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		l.cmd.Process.Kill()
+		l.cmd.Wait()
+	})
+	line, err := l.out.ReadString('\n')
+	if err != nil || strings.HasPrefix(line, "error:") {
+		t.Fatalf("launch: %q %v", line, err)
+	}
+	sock, hexed, ok := strings.Cut(strings.TrimSuffix(line, "\n"), "#")
+	raw, err := hex.DecodeString(hexed)
+	if !ok || err != nil || len(raw) != len(l.secret) {
+		t.Fatalf("address %q", line)
+	}
+	l.sock = sock
+	copy(l.secret[:], raw)
+	if !regexp.MustCompile(`^dev-[0-9a-f]{16}\.sock$`).MatchString(filepath.Base(sock)) || filepath.Dir(sock) != dir {
+		t.Fatalf("socket %q", sock)
+	}
+	for pid := range openerProcesses(t) {
+		if !before[pid] {
+			if l.pid != "" {
+				t.Fatalf("two new openers: %s, %s", l.pid, pid)
+			}
+			l.pid = pid
+		}
+	}
+	if l.pid == "" {
+		t.Fatal("no opener process")
+	}
+	return l
+}
+
+// openerProcesses are the running openers that a test of this binary started.
+func openerProcesses(t *testing.T) map[string]bool {
+	t.Helper()
+	found := map[string]bool{}
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		line, err := os.ReadFile("/proc/" + e.Name() + "/cmdline")
+		if err == nil && string(line) == openerName+"\x00"+openerCommand+"\x00" {
+			found[e.Name()] = true
+		}
+	}
+	return found
+}
+
+// stillRuns reports whether pid is a process that has not ended (a zombie has).
+func stillRuns(pid string) bool {
+	stat, err := os.ReadFile("/proc/" + pid + "/stat")
+	if err != nil {
+		return false
+	}
+	_, after, _ := strings.Cut(string(stat), ") ")
+	return !strings.HasPrefix(after, "Z")
+}
+
+func wantEnd(t *testing.T, l *launch) {
+	t.Helper()
+	for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+		if _, err := os.Lstat(l.sock); errors.Is(err, fs.ErrNotExist) && !stillRuns(l.pid) {
+			return
+		}
+	}
+	_, err := os.Lstat(l.sock)
+	t.Errorf("after 2 s: opener running %v, socket: %v", stillRuns(l.pid), err)
+}
+
+// socketDir is a folder whose sockets have a path of at most 107 bytes.
+func socketDir(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp("", "o")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(d) })
+	if len(d)+len("/dev-0123456789abcdef.sock") > 107 {
+		t.Skip("TMPDIR is too long for a socket")
+	}
+	return d
+}
+
+func TestStartOpenerFails(t *testing.T) {
+	ps := []devPattern{mustPattern(t, "/dev/ful*", true)}
+	long := filepath.Join(t.TempDir(), strings.Repeat("x", 100))
+	if err := os.Mkdir(long, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for name, dir := range map[string]string{"path too long": long, "no folder": "/nowhere/at/all"} {
+		env, err := startOpener(ps, dir)
+		if err == nil || env != "" {
+			t.Errorf("%s: %q %v", name, env, err)
+		} else {
+			t.Logf("%s: %v", name, err)
+		}
+	}
+	if left, err := os.ReadDir(long); err != nil || len(left) != 0 {
+		t.Errorf("left behind: %v %v", left, err)
+	}
+}
+
+// The process: what it holds, where it stands, and how it looks.
+func TestOpenerProcess(t *testing.T) {
+	dir := socketDir(t)
+	// A descriptor that the launch inherited from its caller, and that is not
+	// closed on exec.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	l := startLaunch(t, dir, w, w, w)
+	w.Close()
+
+	read := func(name string) string {
+		s, err := os.ReadFile("/proc/" + l.pid + "/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(s)
+	}
+	for _, fd := range []string{"0", "1", "2"} {
+		if to, err := os.Readlink("/proc/" + l.pid + "/fd/" + fd); to != "/dev/null" {
+			t.Errorf("descriptor %s: %q %v", fd, to, err)
+		}
+	}
+	pipe, err := os.Readlink("/proc/self/fd/" + strconv.Itoa(int(r.Fd())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir("/proc/" + l.pid + "/fd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sockets := 0
+	for _, e := range entries {
+		to, _ := os.Readlink("/proc/" + l.pid + "/fd/" + e.Name())
+		if to == pipe {
+			t.Errorf("descriptor %s is the caller's pipe", e.Name())
+		}
+		if strings.HasPrefix(to, "socket:") {
+			sockets++
+		}
+		t.Log(e.Name(), to)
+	}
+	if sockets != 1 {
+		t.Errorf("%d sockets, want the listening one only", sockets)
+	}
+	if cwd, err := os.Readlink("/proc/" + l.pid + "/cwd"); cwd != "/" {
+		t.Errorf("working folder %q %v", cwd, err)
+	}
+	_, after, _ := strings.Cut(read("stat"), ") ")
+	f := strings.Fields(after) // state ppid pgrp session tty
+	// An orphan goes to the first process, which in a container may be this test.
+	if f[1] == strconv.Itoa(l.cmd.Process.Pid) || (f[1] == strconv.Itoa(os.Getpid()) && os.Getpid() != 1) {
+		t.Errorf("parent %s: a child of the launch", f[1])
+	}
+	if f[3] != l.pid || f[4] != "0" {
+		t.Errorf("session %s, terminal %s", f[3], f[4])
+	}
+	if env := read("environ"); env != "" {
+		t.Errorf("environment %q", env)
+	}
+	if !strings.Contains(read("status"), "NoNewPrivs:\t1\n") {
+		t.Error("no_new_privs is not set")
+	}
+	var st unix.Stat_t
+	if err := unix.Lstat(l.sock, &st); err != nil || st.Mode != unix.S_IFSOCK|0o600 {
+		t.Errorf("socket mode %o %v", st.Mode, err)
+	}
+	// The launch ends: its caller reads to the end of the pipe at once.
+	io.WriteString(l.in, "\n")
+	r.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadAll(r); err != nil {
+		t.Error("the pipe stayed open:", err)
+	}
+	l.cmd.Wait()
+	wantEnd(t, l)
+}
+
+func TestOpenerEnds(t *testing.T) {
+	t.Run("the launch exits", func(t *testing.T) {
+		l := startLaunch(t, socketDir(t))
+		io.WriteString(l.in, "\n")
+		l.cmd.Wait()
+		wantEnd(t, l)
+	})
+	t.Run("the launch is killed", func(t *testing.T) {
+		l := startLaunch(t, socketDir(t))
+		l.cmd.Process.Signal(syscall.SIGKILL)
+		wantEnd(t, l) // while the launch is not waited for yet
+	})
+	t.Run("the launch becomes another program", func(t *testing.T) {
+		l := startLaunch(t, socketDir(t))
+		io.WriteString(l.in, "exec\n")
+		io.WriteString(l.in, "echoed\n")
+		if line, err := l.out.ReadString('\n'); line != "echoed\n" {
+			t.Fatalf("%q %v", line, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		c := dialOpener(t, l.sock)
+		if errno, _, _, closed := askOpener(t, c, l.secret, flagsWhich, ""); errno != 0 || closed {
+			t.Fatalf("the opener ended with the exec: %v %v", errno, closed)
+		}
+		l.in.Close()
+		l.cmd.Wait()
+		wantEnd(t, l)
+	})
+	t.Run("SIGTERM", func(t *testing.T) {
+		l := startLaunch(t, socketDir(t))
+		pid, err := strconv.Atoi(l.pid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := unix.Kill(pid, unix.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		wantEnd(t, l)
+	})
+}
+
+func TestOpenerWithItsSocketReplaced(t *testing.T) {
+	l := startLaunch(t, socketDir(t))
+	c := dialOpener(t, l.sock)
+	wantAddressed := func() {
+		t.Helper()
+		if errno, rest, _, closed := askOpener(t, c, l.secret, flagsWhich, ""); errno != 0 || rest != "rw /dev/ful*\n" || closed {
+			t.Errorf("which: %v %q %v", errno, rest, closed)
+		}
+	}
+	wantAddressed()
+	if err := os.Remove(l.sock); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(l.sock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantAddressed()
+	io.WriteString(l.in, "\n")
+	l.cmd.Wait()
+	for end := time.Now().Add(2 * time.Second); stillRuns(l.pid) && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if stillRuns(l.pid) {
+		t.Error("the opener did not end")
+	}
+	if _, err := os.Lstat(l.sock); err != nil {
+		t.Error("what took the socket's place is gone:", err)
+	}
+}
+
+func TestTwoOpenersInOneFolder(t *testing.T) {
+	dir := socketDir(t)
+	a, b := startLaunch(t, dir), startLaunch(t, dir)
+	if a.sock == b.sock || a.secret == b.secret {
+		t.Fatal("not apart")
+	}
+	// The secret of one does not serve at the other.
+	if errno, _, _, _ := askOpener(t, dialOpener(t, a.sock), b.secret, flagsWhich, ""); errno != unix.EACCES {
+		t.Error("another launch's secret:", errno)
+	}
+	io.WriteString(a.in, "\n")
+	a.cmd.Wait()
+	wantEnd(t, a)
+	if errno, _, _, closed := askOpener(t, dialOpener(t, b.sock), b.secret, flagsWhich, ""); errno != 0 || closed {
+		t.Error("the other one:", errno, closed)
+	}
+}
+
+// Devices through the opener's socket. /dev/full stands for a device.
+func TestOpenerOpens(t *testing.T) {
+	needDevice(t, "/dev/full")
+	l := startLaunch(t, socketDir(t))
+	c := dialOpener(t, l.sock)
+	askOpener(t, c, l.secret, flagsWhich, "") // the connection is taken now
+	before := openDescriptors(t, l.pid)
+
+	for i := range 3000 {
+		errno, _, fds, closed := askOpener(t, c, l.secret, unix.O_RDWR, "/dev/full")
+		if errno != 0 || closed || len(fds) != 1 {
+			t.Fatalf("%v, %d descriptors, closed %v", errno, len(fds), closed)
+		}
+		if i == 0 {
+			if _, err := unix.Write(fds[0], []byte("x")); err != unix.ENOSPC {
+				t.Errorf("writing: %v, want the device's own answer", err)
+			}
+		}
+		unix.Close(fds[0])
+	}
+	for _, name := range []string{"/dev/zero", "/proc/self/root/dev/full", "/proc/" + l.pid + "/root/dev/full", "/proc/self/cwd/full"} {
+		errno, _, fds, _ := askOpener(t, c, l.secret, unix.O_RDONLY, name)
+		if errno != unix.EACCES || len(fds) != 0 {
+			t.Errorf("%s: %v, %d descriptors", name, errno, len(fds))
+		}
+	}
+	waitDescriptors(t, l.pid, before)
+}
+
+// A pattern's device that is not there yet, appears, goes and comes again; and
+// ioctl works on what is passed. Pseudo terminals stand for such devices.
+func TestOpenerWithAPty(t *testing.T) {
+	needDevice(t, "/dev/ptmx")
+	// newPty makes the terminal whose name is slave, or the first one.
+	var slave string
+	newPty := func() int {
+		t.Helper()
+		m, err := unix.Open("/dev/ptmx", unix.O_RDWR|unix.O_NOCTTY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := unix.IoctlGetInt(m, unix.TIOCGPTN)
+		if err == nil {
+			err = unix.IoctlSetPointerInt(m, unix.TIOCSPTLCK, 0)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if name := "/dev/pts/" + strconv.Itoa(n); slave == "" {
+			slave = name
+		} else if name != slave {
+			t.Skipf("another program took %s", slave)
+		}
+		return m
+	}
+	unix.Close(newPty()) // its number is free again
+
+	before := openerProcesses(t)
+	env, err := startOpener([]devPattern{mustPattern(t, slave, true)}, socketDir(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock, hexed, _ := strings.Cut(env, "#")
+	var s secret
+	if _, err := hex.Decode(s[:], []byte(hexed)); err != nil {
+		t.Fatal(err)
+	}
+	c := dialOpener(t, sock)
+	wantGone := func() {
+		t.Helper()
+		if errno, _, fds, _ := askOpener(t, c, s, unix.O_RDWR, slave); errno != unix.ENOENT || len(fds) != 0 {
+			t.Errorf("not there: %v, %d descriptors", errno, len(fds))
+		}
+	}
+	for range 2 {
+		wantGone()
+		master := newPty()
+		errno, _, fds, _ := askOpener(t, c, s, unix.O_RDWR, slave)
+		if errno != 0 || len(fds) != 1 {
+			t.Fatalf("there: %v, %d descriptors", errno, len(fds))
+		}
+		if _, err := unix.IoctlGetTermios(fds[0], unix.TCGETS); err != nil {
+			t.Error("ioctl on the passed descriptor:", err)
+		}
+		unix.Close(fds[0])
+		unix.Close(master)
+	}
+	// Opening a terminal did not make it the opener's own.
+	for pid := range openerProcesses(t) {
+		if stat, err := os.ReadFile("/proc/" + pid + "/stat"); err == nil && !before[pid] {
+			_, after, _ := strings.Cut(string(stat), ") ")
+			if f := strings.Fields(string(after)); f[4] != "0" {
+				t.Error("the opener has a terminal:", f[4])
+			}
+		}
 	}
 }
