@@ -13,9 +13,13 @@ Unprivileged — no root, no containers, no namespaces.
     claustrum [--ro P]... [--rox P]... [--rw P]... [--rwx P]... \
               [--best-effort] [--abi-min N] [--scope-signals[=MODE]] \
               [--scope-unix[=MODE] [--unix P]...] \
-              [--deny-tcp PORT]... [--deny-tcp-mode=MODE] -- CMD [ARGS...]
+              [--deny-tcp PORT]... [--deny-tcp-mode=MODE] \
+              [--ro-dev PATTERN]... [--rw-dev PATTERN]... [--dev-dir DIR] \
+              -- CMD [ARGS...]
     claustrum --no-fs [--scope-signals[=MODE]] [--scope-unix[=MODE] [--unix P]...] \
               [--deny-tcp PORT]... [--deny-tcp-mode=MODE] -- CMD [ARGS...]
+    claustrum with-devices -- CMD [ARGS...]
+    claustrum probe-devices
 
 | Flag | Grants |
 |------|--------|
@@ -165,6 +169,66 @@ kernel memory until its last process ended. A claustrum inside with its own
 the rules once per thread of claustrum while it starts: expect about 0.1 s more,
 and several times the memory for that moment (an estimate, from applying them
 that way on a newer kernel).
+
+### Devices that come and go
+
+A grant holds the files that exist when the command starts, so a camera or a
+serial adapter that is plugged in later is closed, unless all of `/dev` is
+granted. A device pattern names such devices instead:
+
+    claustrum ... --rw-dev '/dev/video*' --ro-dev '/dev/ttyACM?' --dev-dir "$dir" -- CMD
+    # and inside the sandbox:
+    claustrum with-devices -- PROGRAM [ARGS...]
+
+`with-devices` runs `PROGRAM`, and what it starts in turn, so that opening a
+device that matches a pattern works, also one that appeared, or appeared again,
+after the start. Without `with-devices` nothing is opened that the grants do not
+open.
+
+- `--ro-dev PATTERN` (read) and `--rw-dev PATTERN` (read and write), repeatable.
+  A pattern lies below `/dev/`; `*` and `?` stand in its last part only, which
+  needs at least one other character. No `[`, `~`, `.` or `..` parts, no `**`.
+- **Character devices only.** Disks and other block devices, files, fifos,
+  sockets and folders are refused, whatever their name.
+- `--dev-dir DIR` is needed with them: an existing, writable folder of your own,
+  in which the socket of this launch is made. It grants no file access; give
+  `--rw` on it if the command is to use the folder otherwise. Under
+  `--scope-unix` the sockets in it can be reached.
+- The command finds `CLAUSTRUM_DEVICES` (where to ask) and `CLAUSTRUM_SELF`
+  (claustrum's own path, which it may run) in its environment. A launch without
+  patterns removes both.
+- The sandbox also lets the names in `/dev` and below be listed, which opens
+  nothing.
+- Without a session that has patterns, `with-devices` says so in one line and
+  runs the program as usual.
+
+A small process, the opener, starts with the launch, outside the sandbox. It
+takes a name and a mode, checks them against the patterns, opens the device
+itself and hands over the open file. It can reach nothing but `/dev`, `/proc`
+and its socket, and it ends when the command's first process ends.
+`with-devices` asks it through a seccomp filter on the program's calls that open
+a file; every other call, and every open that no pattern matches, is decided by
+the sandbox as without it.
+
+It needs Linux 5.19 or later. `claustrum probe-devices` prints `devices: on` or
+`devices: unavailable: <reason>`. A launch that cannot have the patterns says
+`claustrum: devices unavailable: <reason>; running without them` and runs the
+command.
+
+**Limits:**
+
+- The devices a pattern names are still subject to the account's own rights.
+- An opened device stays open until the program closes it.
+- When the opener is gone, opening a device is refused; the next launch starts a
+  new one.
+- Opening a device again through `/proc/self/fd` is refused, and so are opens by
+  32-bit programs, through `io_uring`, and by a program with another root or
+  other mounts.
+- `with-devices` does not work inside `with-devices`, nor for a program that
+  uses seccomp notifications itself. Tracers that rely on seccomp
+  (`strace --seccomp-bpf`, proot) do not see the program's opens.
+- Each open of a program under `with-devices` costs some tens of microseconds.
+- Patterns cannot be combined with `--no-fs`.
 
 ### No path rules
 
