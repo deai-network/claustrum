@@ -204,8 +204,8 @@ open.
 
 A small process, the opener, starts with the launch, outside the sandbox. It
 takes a name and a mode, checks them against the patterns, opens the device
-itself and hands over the open file. It can reach nothing but `/dev`, `/proc`
-and its socket, and it ends when the command's first process ends.
+itself and hands over the open file. It confines itself to `/dev`, `/proc` and
+its socket as far as the kernel's Landlock can (see the limits), and it ends when the command's first process ends.
 `with-devices` asks it through a seccomp filter on the program's calls that open
 a file; every other call, and every open that no pattern matches, is decided by
 the sandbox as without it.
@@ -218,6 +218,17 @@ command.
 **Limits:**
 
 - The devices a pattern names are still subject to the account's own rights.
+- `--ro-dev` limits reading and writing only. A device's own control calls
+  (`ioctl`) work on a descriptor opened for reading, also those that change the
+  device.
+- A sandbox made inside a program under `with-devices` (Landlock, or claustrum
+  once more) does not keep the matching devices from what runs in it: the filter
+  is inherited, and the opener hands them in whatever the inner rules say.
+- How far the opener confines itself depends on the kernel's Landlock version.
+  Files are confined wherever Landlock is; TCP connections from Linux 6.7,
+  signals and abstract unix sockets from 6.12, path unix sockets from 7.1, and
+  UDP only on kernels newer still. What a kernel cannot confine stays open to
+  the opener, as to any program of the account.
 - An opened device stays open until the program closes it.
 - When the opener is gone, opening a device is refused; the next launch starts a
   new one.
