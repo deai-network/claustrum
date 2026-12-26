@@ -18,6 +18,17 @@ func (s *stringSlice) Set(v string) error {
 	return nil
 }
 
+// privateCommands are the first arguments that are dispatched before any flag is
+// read; each gets what follows it. To run a program of such a name, put it after
+// "--".
+var privateCommands = map[string]func(args []string) int{
+	"claustrum-opener":     func([]string) int { return openerMain() },
+	"claustrum-supervisor": func([]string) int { return supervisorMain() },
+	"claustrum-program":    programMain,
+	"with-devices":         withDevices,
+	"probe-devices":        func([]string) int { return probeDevices() },
+}
+
 func usage(w *os.File) {
 	fmt.Fprintf(w, `claustrum %s — run a command confined to a filesystem allowlist (Landlock).
 
@@ -25,9 +36,13 @@ Usage:
   claustrum [--ro P]... [--rox P]... [--rw P]... [--rwx P]... \
             [--best-effort] [--abi-min N] [--scope-signals[=MODE]]
             [--scope-unix[=MODE] [--unix P]...]
-            [--deny-tcp PORT]... [--deny-tcp-mode=MODE] -- CMD [ARGS...]
+            [--deny-tcp PORT]... [--deny-tcp-mode=MODE]
+            [--ro-dev PATTERN]... [--rw-dev PATTERN]... [--dev-dir DIR]
+            -- CMD [ARGS...]
   claustrum --no-fs [--scope-signals[=MODE]] [--scope-unix[=MODE] [--unix P]...]
             [--deny-tcp PORT]... [--deny-tcp-mode=MODE] -- CMD [ARGS...]
+  claustrum with-devices -- CMD [ARGS...]
+  claustrum probe-devices
 
 Grants (repeatable):
   --ro   PATH   read-only
@@ -65,6 +80,13 @@ Options:
                   best-effort (the default): on a kernel that cannot, print a
                   note to stderr and run CMD anyway. strict: exit %d without
                   running CMD instead. Needs --deny-tcp.
+  --ro-dev PATTERN, --rw-dev PATTERN
+                  devices that a program started with "claustrum with-devices"
+                  may open, read-only or read and write, also ones that appear
+                  later (repeatable). Character devices only. PATTERN lies below
+                  /dev/; * and ? stand in its last part only. Needs --dev-dir.
+  --dev-dir DIR   an existing, writable folder of your own for the socket of
+                  the device patterns
   --no-fs         apply no path rules; needs --scope-signals, --scope-unix or
                   --deny-tcp, and no grants
   --version       print version and exit
@@ -86,6 +108,7 @@ func run(argv []string) int {
 	var scope, unixScope, denyMode scopeMode
 	var denyPorts portList
 	var abiMin int
+	var dev deviceOptions
 	fs.Var((*stringSlice)(&g.ro), "ro", "read-only path (repeatable)")
 	fs.Var((*stringSlice)(&g.rox), "rox", "read+exec path (repeatable)")
 	fs.Var((*stringSlice)(&g.rw), "rw", "read+write path (repeatable)")
@@ -97,9 +120,18 @@ func run(argv []string) int {
 	fs.Var((*stringSlice)(&g.unix), "unix", "outside socket or folder of sockets that stays reachable (repeatable)")
 	fs.Var(&denyPorts, "deny-tcp", "TCP port that cannot be connected to (repeatable)")
 	fs.Var((*scopeFlag)(&denyMode), "deny-tcp-mode", "where --deny-tcp cannot hold (best-effort|strict)")
+	fs.Var(&dev.ro, "ro-dev", "pattern of devices to open read-only (repeatable)")
+	fs.Var(&dev.rw, "rw-dev", "pattern of devices to open read and write (repeatable)")
+	fs.StringVar(&dev.dir, "dev-dir", "", "folder for the socket of the device patterns")
 	fs.BoolVar(&noFS, "no-fs", false, "apply no path rules")
 	fs.BoolVar(&showVersion, "version", false, "print version and exit")
 	fs.Usage = func() { usage(os.Stderr) }
+
+	if len(argv) > 0 {
+		if f, ok := privateCommands[argv[0]]; ok {
+			return f(argv[1:])
+		}
+	}
 
 	if err := rejectScopeTrue(argv); err != nil {
 		fmt.Fprintf(os.Stderr, "claustrum: %v\n", err)
@@ -125,6 +157,16 @@ func run(argv []string) int {
 		}
 	} else if denyMode == scopeOff {
 		denyMode = scopeBestEffort
+	}
+
+	if noFS && dev.given() {
+		fmt.Fprintln(os.Stderr, "claustrum: --ro-dev, --rw-dev and --dev-dir cannot be combined with --no-fs")
+		return exitUsage
+	}
+	devPatterns, devDir, err := dev.check()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "claustrum: %v\n", err)
+		return exitUsage
 	}
 
 	if noFS && ((scope == scopeOff && unixScope == scopeOff && len(denyPorts) == 0) || len(g.ro)+len(g.rox)+len(g.rw)+len(g.rwx) > 0) {
@@ -168,6 +210,14 @@ func run(argv []string) int {
 		r.denyTCP = denyPorts
 	}
 
+	// The opener starts outside the sandbox, so before anything is confined.
+	// Its address is not handed to CMD yet.
+	if len(devPatterns) > 0 {
+		if _, err := startOpener(devPatterns, devDir); err != nil {
+			fmt.Fprintf(os.Stderr, "claustrum: devices unavailable: %v; running without them\n", err)
+		}
+	}
+
 	// The path rules and the scopes are one Landlock layer (applySandbox): a
 	// separate scope layer breaks renames between directories.
 	if !noFS {
@@ -187,7 +237,7 @@ func run(argv []string) int {
 		}
 	}
 
-	code, err := execCommand(cmd)
+	code, err = execCommand(cmd)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "claustrum: %v\n", err)
 	}
