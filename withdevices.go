@@ -30,6 +30,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
@@ -401,14 +402,16 @@ func runSupervised(cmd, patterns []string) int {
 		case reportFailed:
 			return without(r.Text)
 		case reportStopped:
+			stop := r.Value
 			select {
 			case r, ok = <-reports: // it went on, or ended, in the meantime
+				send(-stop)
 				continue
 			default:
 			}
 			// Sent to this thread, so it has taken effect when the call returns.
 			unix.Tgkill(unix.Getpid(), unix.Gettid(), unix.SIGSTOP)
-			send(-r.Value)
+			send(-stop)
 		}
 		r, ok = <-reports
 	}
@@ -541,9 +544,10 @@ func supervisorMain() int {
 
 	var (
 		execed, ended, told bool
-		stops               int
-		unused              <-chan struct{} // closed when no process has the filter
-		waiting             []int           // signals for the program before it is one
+		stops, answered     int              // the last stop with-devices went on after
+		again               <-chan time.Time // the next SIGCONT for it
+		unused              <-chan struct{}  // closed when no process has the filter
+		waiting             []int            // signals for the program before it is one
 	)
 	kill := func(sig int) {
 		if !ended {
@@ -551,12 +555,13 @@ func supervisorMain() int {
 		}
 	}
 	// wake continues with-devices if it stands stopped for the program, which
-	// has gone on or ended without it.
+	// has gone on or ended without it. It may be about to stop only, and then
+	// misses the SIGCONT: repeated until it answers that stop.
 	wake := func() {
-		if told && os.Getppid() == parent {
+		if !told && answered < stops && os.Getppid() == parent {
 			unix.Kill(parent, unix.SIGCONT)
+			again = time.After(10 * time.Millisecond)
 		}
-		told = false
 	}
 	// collect takes every change there is among the children, the adopted ones
 	// too. It runs in this loop, so that what with-devices sends is weighed
@@ -576,20 +581,23 @@ func supervisorMain() int {
 				out.Encode(report{What: reportStopped, Value: stops})
 			case status.Continued():
 				out.Encode(report{What: reportContinued})
+				told = false
 				wake()
 			case status.Signaled():
 				ended = true
 				out.Encode(report{What: reportKilled, Value: int(status.Signal())})
+				told = false
 				wake()
 			default:
 				ended = true
 				out.Encode(report{What: reportExited, Value: status.ExitStatus()})
+				told = false
 				wake()
 			}
 		}
 	}
 	collect() // what happened before SIGCHLD was asked for
-	for !ended || !execed || unused != nil {
+	for !ended || !execed || unused != nil || (answered < stops && os.Getppid() == parent) {
 		select {
 		case l, ok := <-listeners:
 			if ok {
@@ -611,6 +619,7 @@ func supervisorMain() int {
 				// Only if the program still is as it stopped then: a late
 				// answer must not undo a newer stop.
 				collect()
+				answered = max(answered, -n)
 				if told && -n == stops {
 					kill(int(unix.SIGCONT))
 				}
@@ -619,6 +628,9 @@ func supervisorMain() int {
 			default:
 				kill(n)
 			}
+		case <-again:
+			again = nil
+			wake()
 		case <-changed:
 			collect()
 		case <-unused:
@@ -673,9 +685,20 @@ type addDescriptor struct {
 	flags, source, target, fdFlags uint32
 }
 
+// ioctl is the one way to the listener; its argument is p or, without one,
+// value. The kernel does not restart these calls after a signal (the Go
+// runtime's preemption is one), so they are repeated.
+func ioctl(fd int, request uint, p unsafe.Pointer, value uintptr) syscall.Errno {
+	for {
+		_, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(request), uintptr(p)+value)
+		if e != unix.EINTR {
+			return e
+		}
+	}
+}
+
 func ioctlPointer(fd int, request uint, p unsafe.Pointer) syscall.Errno {
-	_, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(request), uintptr(p))
-	return e
+	return ioctl(fd, request, p, 0)
 }
 
 type supervisor struct {
@@ -684,8 +707,6 @@ type supervisor struct {
 	own      worldID
 }
 
-// serve answers the listener's calls, each on its own. The channel is closed
-// when no process has the filter any more.
 // sameWorld says that a name means the same file for the caller as for the
 // opener, which is in this process's world: not so with another root or other
 // mounts.
@@ -694,30 +715,55 @@ func (s *supervisor) sameWorld(tid int) bool {
 	return err == nil && w == s.own
 }
 
+// serve answers the listener's calls, each on its own. The channel is closed
+// when no process has the filter any more, or the listener failed: then it is
+// closed too, and calls get ENOSYS instead of waiting for an answer.
 func (s *supervisor) serve(l int) <-chan struct{} {
 	unused := make(chan struct{})
+	// Ends the watch for the hang-up: while that polls l, l stays open.
+	stop, err := unix.Eventfd(0, unix.EFD_CLOEXEC)
+	if err != nil {
+		unix.Close(l)
+		close(unused)
+		return unused
+	}
 	// Wakes the answering thread on the caller's CPU (Linux 6.6); only speed.
-	unix.Syscall(unix.SYS_IOCTL, uintptr(l), uintptr(unix.SECCOMP_IOCTL_NOTIF_SET_FLAGS), unix.SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
+	ioctl(l, unix.SECCOMP_IOCTL_NOTIF_SET_FLAGS, nil, unix.SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
+	watched := make(chan struct{})
 	go func() {
-		defer close(unused)
-		fds := []unix.PollFd{{Fd: int32(l)}} // a hang-up is always reported
+		defer close(watched)
+		// A hang-up is always reported.
+		fds := []unix.PollFd{{Fd: int32(l)}, {Fd: int32(stop), Events: unix.POLLIN}}
 		for {
 			_, err := unix.Poll(fds, -1)
-			if err != unix.EINTR && (err != nil || fds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0) {
+			if err != unix.EINTR && (err != nil || fds[0].Revents&(unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0 || fds[1].Revents != 0) {
 				return
 			}
 		}
 	}()
+	failed := make(chan struct{})
 	go func() {
 		for {
 			n := new(notification) // the kernel wants it zeroed
 			switch ioctlPointer(l, unix.SECCOMP_IOCTL_NOTIF_RECV, unsafe.Pointer(n)) {
 			case 0:
 				go s.answer(l, n)
-			case unix.EINTR, unix.ENOENT: // ENOENT: the caller is gone again
+			case unix.ENOENT: // the caller is gone again
 			default:
+				close(failed)
 				return
 			}
+		}
+	}()
+	go func() {
+		defer close(unused)
+		defer unix.Close(stop)
+		select {
+		case <-watched:
+		case <-failed:
+			unix.Write(stop, binary.NativeEndian.AppendUint64(nil, 1))
+			<-watched
+			unix.Close(l)
 		}
 	}()
 	return unused
@@ -726,12 +772,15 @@ func (s *supervisor) serve(l int) <-chan struct{} {
 // answer gives the caller a descriptor from the opener or the opener's errno, and
 // else lets the call go on as it is.
 func (s *supervisor) answer(l int, n *notification) {
+	// ENOENT: the caller is gone. Any other errno says that the call has its
+	// answer already or that the answer is malformed: nothing to do either way.
 	send := func(r response) {
 		r.id = n.id
 		ioctlPointer(l, unix.SECCOMP_IOCTL_NOTIF_SEND, unsafe.Pointer(&r))
 	}
 	goOn := func() { send(response{flags: unix.SECCOMP_USER_NOTIF_FLAG_CONTINUE}) }
 	// valid says that the call still waits: its thread's number is its own.
+	// Any errno, ENOENT for a caller that is gone, says it does not.
 	valid := func() bool {
 		id := n.id
 		return ioctlPointer(l, unix.SECCOMP_IOCTL_NOTIF_ID_VALID, unsafe.Pointer(&id)) == 0
@@ -755,8 +804,8 @@ func (s *supervisor) answer(l int, n *notification) {
 	default:
 		defer unix.Close(fd)
 		add := addDescriptor{id: n.id, flags: unix.SECCOMP_ADDFD_FLAG_SEND, source: uint32(fd), fdFlags: flags & unix.O_CLOEXEC}
-		// ENOENT: the caller is gone. Anything else, such as no free
-		// descriptor in the caller, is what the open says.
+		// ENOENT: the caller is gone. Anything else, such as EMFILE with no
+		// free descriptor in the caller, is what the open says.
 		if e := ioctlPointer(l, unix.SECCOMP_IOCTL_NOTIF_ADDFD, unsafe.Pointer(&add)); e != 0 && e != unix.ENOENT {
 			send(response{errno: -int32(e)})
 		}

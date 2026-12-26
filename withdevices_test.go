@@ -10,12 +10,14 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"encoding/gob"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -456,6 +458,8 @@ func TestWithDevices(t *testing.T) {
 		{"in a sandbox", testInSandbox},
 		{"threads of a static program", testStatic},
 		{"side by side", testSideBySide},
+		{"signals to the supervisor while it answers", testSignalsWhileAnswering},
+		{"continued before it stopped", testContinuedTooEarly},
 		{"signal in the middle of an open", testSignalInOpen},
 		{"opener gone", testOpenerGone},
 		{"connection closed by the opener", testReconnect},
@@ -661,10 +665,13 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 )
 
 func main() {
+	fmt.Fprintln(os.Stderr, os.Getppid())
+	rounds, _ := strconv.Atoi(os.Args[3])
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	wrong := 0
@@ -673,7 +680,7 @@ func main() {
 		go func() {
 			defer wg.Done()
 			runtime.LockOSThread()
-			for range 100 {
+			for range rounds {
 				a, err1 := os.ReadFile(os.Args[1])
 				b, err2 := os.ReadFile(os.Args[2])
 				if err1 != nil || err2 != nil || string(a) != "opener:"+os.Args[1] || string(b) != "plain" {
@@ -689,7 +696,11 @@ func main() {
 }
 `
 
-func testStatic(t *testing.T, b *bench) {
+// buildStatic builds staticProgram: its arguments are a matching file, another
+// one and how often each of 16 threads reads both; it says the supervisor's pid
+// on stderr first.
+func buildStatic(t *testing.T) string {
+	t.Helper()
 	dir := t.TempDir()
 	os.WriteFile(filepath.Join(dir, "main.go"), []byte(staticProgram), 0o600)
 	os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module static\n\ngo 1.24\n"), 0o600)
@@ -698,8 +709,147 @@ func testStatic(t *testing.T, b *bench) {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
-	out, _ := b.finish(b.command(filepath.Join(dir, "static"), b.file("video1"), b.file("other")))
+	return filepath.Join(dir, "static")
+}
+
+func testStatic(t *testing.T, b *bench) {
+	out, _ := b.finish(b.command(buildStatic(t), b.file("video1"), b.file("other"), "100"))
 	wantLines(t, out, "wrong: 0")
+}
+
+// A signal can interrupt each of the supervisor's ioctls; no call may be left
+// without an answer, or get a wrong one, for that.
+func testSignalsWhileAnswering(t *testing.T, b *bench) {
+	cmd := b.command(buildStatic(t), b.file("video1"), b.file("other"), "1500")
+	var out bytes.Buffer
+	cmd.Stdout = &out
+	errOut, err := cmd.StderrPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	var sup int
+	if _, err := fmt.Fscan(errOut, &sup); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	end := time.After(patience)
+	for {
+		select {
+		case err := <-done:
+			if err != nil || out.String() != "wrong: 0\n" {
+				t.Errorf("%v, %q", err, out.String())
+			}
+			return
+		case <-end:
+			cmd.Process.Kill()
+			t.Fatal("a call was left without an answer")
+		default:
+		}
+		tasks, _ := os.ReadDir(fmt.Sprintf("/proc/%d/task", sup))
+		for _, task := range tasks {
+			if tid, err := strconv.Atoi(task.Name()); err == nil {
+				unix.Tgkill(sup, tid, unix.SIGUSR1)
+			}
+		}
+		time.Sleep(100 * time.Microsecond) // the pace of the signals, not a wait
+	}
+}
+
+// The SIGCONT that ends a stop can come before with-devices has stopped itself,
+// so the supervisor goes on until it hears from it. The test is the
+// with-devices here, one that did not feel the first SIGCONT.
+func testContinuedTooEarly(t *testing.T, b *bench) {
+	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours, theirs := os.NewFile(uintptr(pair[0]), "ours"), os.NewFile(uintptr(pair[1]), "theirs")
+	defer ours.Close()
+	cont := make(chan os.Signal, 100)
+	signal.Notify(cont, unix.SIGCONT)
+	defer signal.Stop(cont)
+
+	sup := exec.Command(b.bin, "claustrum-supervisor")
+	sup.Env = append(os.Environ(), b.f.env())
+	sup.ExtraFiles = []*os.File{theirs}
+	stdout, err := sup.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sup.Start(); err != nil {
+		t.Fatal(err)
+	}
+	theirs.Close()
+	defer sup.Process.Kill()
+	out := gob.NewEncoder(ours)
+	out.Encode(supervisorConfig{Cmd: []string{"sh", "-c", "echo $$; exec sleep 100"}, Fd3: -1})
+	var prog int
+	if _, err := fmt.Fscan(stdout, &prog); err != nil {
+		t.Fatal(err)
+	}
+	reports := make(chan report, 10)
+	go func() {
+		in := gob.NewDecoder(ours)
+		for {
+			var r report
+			if in.Decode(&r) != nil {
+				return
+			}
+			reports <- r
+		}
+	}()
+	expect := func(what byte) {
+		t.Helper()
+		select {
+		case r := <-reports:
+			if r.What != what {
+				t.Fatalf("report %c, want %c", r.What, what)
+			}
+		case <-time.After(patience):
+			t.Fatalf("no report %c", what)
+		}
+	}
+	continued := func(which string) {
+		t.Helper()
+		select {
+		case <-cont:
+		case <-time.After(patience):
+			t.Fatalf("no %s SIGCONT", which)
+		}
+	}
+	unix.Kill(prog, unix.SIGSTOP)
+	expect(reportStopped)
+	unix.Kill(prog, unix.SIGKILL)
+	expect(reportKilled)
+	continued("first")
+	continued("second")
+	out.Encode(-1) // continued, after the stop of that number
+	waitFor(t, sup)
+}
+
+// A listener that fails is closed: its callers then get ENOSYS, and none waits
+// for an answer that will not come.
+func TestServeClosesAFailedListener(t *testing.T) {
+	var p [2]int
+	if err := unix.Pipe2(p[:], unix.O_CLOEXEC); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(p[1])
+	unused := (&supervisor{}).serve(p[0]) // a pipe: receiving from it fails
+	select {
+	case <-unused:
+	case <-time.After(patience):
+		t.Fatal("the listener is still served")
+	}
+	signal.Ignore(unix.SIGPIPE)
+	defer signal.Reset(unix.SIGPIPE)
+	if _, err := unix.Write(p[1], []byte("x")); err != unix.EPIPE {
+		t.Errorf("the listener is still open: write says %v", err)
+	}
 }
 
 func testSideBySide(t *testing.T, b *bench) {
