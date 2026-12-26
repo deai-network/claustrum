@@ -170,6 +170,16 @@ func (f *fakeOpener) open(c int, flags uint32, path string) {
 	case flags&(unix.O_CREAT|unix.O_EXCL) == unix.O_CREAT|unix.O_EXCL:
 		f.answer(c, unix.EEXIST, -1, "")
 	default:
+		if path == "/dev/zero" {
+			fd, err := unix.Open(path, int(flags)&unix.O_ACCMODE|unix.O_CLOEXEC, 0)
+			if err != nil {
+				f.answer(c, unix.EIO, -1, "")
+				return
+			}
+			f.answer(c, 0, fd, "")
+			unix.Close(fd)
+			return
+		}
 		mem, err := unix.MemfdCreate("given", unix.MFD_CLOEXEC)
 		if err != nil {
 			f.answer(c, unix.EIO, -1, "")
@@ -216,7 +226,7 @@ func newBench(t *testing.T, bin string) *bench {
 		t.Fatal(err)
 	}
 	b := &bench{t: t, bin: bin, dev: dev, work: t.TempDir()}
-	b.f = newFakeOpener(t, "rw "+dev+"/video*", "ro "+dev+"/ro*", "rw "+dev+"/sub/pcm?")
+	b.f = newFakeOpener(t, "rw "+dev+"/video*", "ro "+dev+"/ro*", "rw "+dev+"/sub/pcm?", "rw /dev/zer?")
 	return b
 }
 
@@ -593,8 +603,11 @@ hard = resource.getrlimit(resource.RLIMIT_NOFILE)[1]
 resource.setrlimit(resource.RLIMIT_NOFILE, (3, hard))
 r = libc.open((D + "/video0").encode(), 0)
 say(r, name(ctypes.get_errno()))
+os.close(0) # room for one, and its number is 0
+fd = os.open(D + "/video0", os.O_RDONLY)
+say(fd, os.read(fd, 500).decode().replace(D, "$D"))
 `)
-	wantLines(t, out, "False False False 0", "True False False 2", "False True True 1", "-1 EMFILE")
+	wantLines(t, out, "False False False 0", "True False False 2", "False True True 1", "-1 EMFILE", "0 opener:$D/video0")
 	var asked []uint32
 	for _, r := range b.f.requests() {
 		if r.path == video {
@@ -602,7 +615,7 @@ say(r, name(ctypes.get_errno()))
 		}
 	}
 	want := []uint32{unix.O_RDONLY, unix.O_RDWR, unix.O_WRONLY | unix.O_NONBLOCK | unix.O_APPEND,
-		unix.O_RDWR | unix.O_CREAT, unix.O_WRONLY | unix.O_TRUNC, unix.O_RDONLY}
+		unix.O_RDWR | unix.O_CREAT, unix.O_WRONLY | unix.O_TRUNC, unix.O_RDONLY, unix.O_RDONLY}
 	if !slices.Equal(asked, want) {
 		t.Errorf("flags asked: %#o, want %#o", asked, want)
 	}
@@ -667,7 +680,25 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"syscall"
 )
+
+// opened says that an open of path gave a new descriptor, above the standard
+// ones, of what was asked for: the device itself, or the opener's file.
+func opened(path string) bool {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+	if err != nil || fd <= 2 {
+		return false // closing 0, 1 or 2 here would change the later numbers
+	}
+	defer syscall.Close(fd)
+	var got, want syscall.Stat_t
+	if len(path) > 5 && path[:5] == "/dev/" {
+		return syscall.Fstat(fd, &got) == nil && syscall.Stat(path, &want) == nil && got.Rdev == want.Rdev
+	}
+	b := make([]byte, 500)
+	n, err := syscall.Read(fd, b)
+	return err == nil && string(b[:n]) == "opener:"+path
+}
 
 func main() {
 	fmt.Fprintln(os.Stderr, os.Getppid())
@@ -681,9 +712,9 @@ func main() {
 			defer wg.Done()
 			runtime.LockOSThread()
 			for range rounds {
-				a, err1 := os.ReadFile(os.Args[1])
+				ok := opened(os.Args[1])
 				b, err2 := os.ReadFile(os.Args[2])
-				if err1 != nil || err2 != nil || string(a) != "opener:"+os.Args[1] || string(b) != "plain" {
+				if !ok || err2 != nil || string(b) != "plain" {
 					mu.Lock()
 					wrong++
 					mu.Unlock()
@@ -720,7 +751,7 @@ func testStatic(t *testing.T, b *bench) {
 // A signal can interrupt each of the supervisor's ioctls; no call may be left
 // without an answer, or get a wrong one, for that.
 func testSignalsWhileAnswering(t *testing.T, b *bench) {
-	cmd := b.command(buildStatic(t), b.file("video1"), b.file("other"), "1500")
+	cmd := b.command(buildStatic(t), "/dev/zero", b.file("other"), "1500")
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	errOut, err := cmd.StderrPipe()

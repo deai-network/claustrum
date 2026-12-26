@@ -687,18 +687,20 @@ type addDescriptor struct {
 
 // ioctl is the one way to the listener; its argument is p or, without one,
 // value. The kernel does not restart these calls after a signal (the Go
-// runtime's preemption is one), so they are repeated.
-func ioctl(fd int, request uint, p unsafe.Pointer, value uintptr) syscall.Errno {
+// runtime's preemption is one), so they are repeated. It returns what the call
+// returned, which only NOTIF_ADDFD has a use for.
+func ioctl(fd int, request uint, p unsafe.Pointer, value uintptr) (int, syscall.Errno) {
 	for {
-		_, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(request), uintptr(p)+value)
+		r, _, e := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(request), uintptr(p)+value)
 		if e != unix.EINTR {
-			return e
+			return int(r), e
 		}
 	}
 }
 
 func ioctlPointer(fd int, request uint, p unsafe.Pointer) syscall.Errno {
-	return ioctl(fd, request, p, 0)
+	_, e := ioctl(fd, request, p, 0)
+	return e
 }
 
 type supervisor struct {
@@ -803,10 +805,18 @@ func (s *supervisor) answer(l int, n *notification) {
 		send(response{errno: -int32(errno)})
 	default:
 		defer unix.Close(fd)
-		add := addDescriptor{id: n.id, flags: unix.SECCOMP_ADDFD_FLAG_SEND, source: uint32(fd), fdFlags: flags & unix.O_CLOEXEC}
-		// ENOENT: the caller is gone. Anything else, such as EMFILE with no
-		// free descriptor in the caller, is what the open says.
-		if e := ioctlPointer(l, unix.SECCOMP_IOCTL_NOTIF_ADDFD, unsafe.Pointer(&add)); e != 0 && e != unix.ENOENT {
+		// Two steps, not SECCOMP_ADDFD_FLAG_SEND: with that flag the kernel
+		// marks the call answered before the caller has taken the descriptor,
+		// and a signal that ends the wait then leaves the open returning 0.
+		// Without it an interrupted ADDFD changes nothing and is repeated.
+		// Between the two the caller waits, and only its death ends that.
+		add := addDescriptor{id: n.id, source: uint32(fd), fdFlags: flags & unix.O_CLOEXEC}
+		given, e := ioctl(l, unix.SECCOMP_IOCTL_NOTIF_ADDFD, unsafe.Pointer(&add), 0)
+		switch e {
+		case 0:
+			send(response{val: int64(given)}) // the number in the caller, 0 too
+		case unix.ENOENT: // the caller is gone
+		default: // such as EMFILE, no free descriptor in the caller: what the open says
 			send(response{errno: -int32(e)})
 		}
 	}
