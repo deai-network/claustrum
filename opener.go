@@ -4,12 +4,19 @@ package main
 // built yet.
 
 import (
+	"crypto/subtle"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"strconv"
+	"strings"
 	"syscall"
+	"time"
 
+	"github.com/landlock-lsm/go-landlock/landlock"
+	ll "github.com/landlock-lsm/go-landlock/landlock/syscall"
 	"golang.org/x/sys/unix"
 )
 
@@ -67,6 +74,131 @@ func errnoOf(err error) syscall.Errno {
 		return errno
 	}
 	return unix.EACCES
+}
+
+// maxWorkers is how many requests are worked on at once; connections are not
+// limited.
+const maxWorkers = 32
+
+// sendWait is how long an answer waits for an asker that does not read.
+const sendWait = 5 * time.Second
+
+// opener answers the requests of one launch.
+type opener struct {
+	ps      []devPattern
+	secret  secret
+	open    func([]devPattern, string, uint32) (int, syscall.Errno) // openDevice
+	workers chan struct{}
+}
+
+func newOpener(ps []devPattern, s secret) *opener {
+	return &opener{ps: ps, secret: s, open: openDevice, workers: make(chan struct{}, maxWorkers)}
+}
+
+// serve takes connections until the listener is closed.
+func (o *opener) serve(l *net.UnixListener) {
+	for {
+		c, err := l.AcceptUnix()
+		switch {
+		case err == nil:
+			go o.serveConn(c)
+		case errors.Is(err, net.ErrClosed):
+			return
+		default: // out of descriptors or memory, for now
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
+func (o *opener) serveConn(c *net.UnixConn) {
+	defer c.Close()
+	b := make([]byte, maxRequest+1) // one more, so that a longer one shows
+	for {
+		// No room for control messages: descriptors sent here are dropped.
+		n, _, _, _, err := c.ReadMsgUnix(b, nil)
+		if err != nil || n == 0 || !o.handle(c, b[:n]) {
+			return
+		}
+	}
+}
+
+// handle answers one request and reports whether the connection goes on.
+func (o *opener) handle(c *net.UnixConn, request []byte) bool {
+	s, flags, path, err := decodeRequest(request)
+	if len(request) < requestHeader || subtle.ConstantTimeCompare(s[:], o.secret[:]) != 1 {
+		send(c, unix.EACCES, "", -1)
+		return false
+	}
+	if err != nil {
+		return send(c, unix.EACCES, "", -1)
+	}
+	if flags == flagsWhich {
+		var list strings.Builder
+		for _, p := range o.ps {
+			mode := "ro"
+			if p.write {
+				mode = "rw"
+			}
+			fmt.Fprintf(&list, "%s %s/%s\n", mode, p.dir, p.name)
+		}
+		return send(c, 0, list.String(), -1)
+	}
+	fd, errno := func() (int, syscall.Errno) {
+		o.workers <- struct{}{}
+		defer func() { <-o.workers }()
+		return o.open(o.ps, path, flags)
+	}()
+	return send(c, errno, "", fd)
+}
+
+// send writes one answer. A descriptor given to it is closed here, sent or not.
+func send(c *net.UnixConn, errno syscall.Errno, rest string, fd int) bool {
+	var rights []byte
+	if fd >= 0 {
+		defer unix.Close(fd)
+		if errno == 0 {
+			rights = unix.UnixRights(fd)
+		}
+	}
+	b := binary.LittleEndian.AppendUint32(nil, uint32(errno))
+	if err := c.SetWriteDeadline(time.Now().Add(sendWait)); err != nil {
+		return false
+	}
+	_, _, err := c.WriteMsgUnix(append(b, rest...), rights, nil)
+	return err == nil
+}
+
+// confineOpener shuts this process into what the opener needs: reading and
+// writing files below /dev, reading /proc and removing files in dir. Nothing
+// runs, no TCP or UDP port is reached, and no process outside is signalled or
+// reached over an abstract socket, as far as the kernel can do that. Device
+// ioctls are not handled (handledFS): a right handled here and not granted at
+// the open would make every ioctl on a passed descriptor fail.
+func confineOpener(dir string) error {
+	if kernelABI() < 1 {
+		return errors.New("Landlock unavailable")
+	}
+	abi, _ := scopeABI()
+	handled := handledFS
+	if abi >= pathUnixABI {
+		handled |= unixSet
+	}
+	args := []any{handled, landlock.AccessNetSet(ll.AccessNetConnectTCP | ll.AccessNetBindTCP |
+		ll.AccessNetBindUDP | ll.AccessNetConnectSendUDP)}
+	if abi >= abstractUnixABI {
+		args = append(args, landlock.ScopedSet(ll.ScopeSignal|ll.ScopeAbstractUnixSocket))
+	}
+	cfg, err := landlock.NewConfig(args...)
+	if err != nil {
+		return err
+	}
+	// BestEffort leaves out what an older kernel does not have. This sets
+	// no_new_privs as well.
+	return cfg.BestEffort().Restrict(
+		landlock.PathAccess(landlock.AccessFSSet(ll.AccessFSReadFile|ll.AccessFSWriteFile), "/dev"),
+		landlock.PathAccess(readRights, "/proc"),
+		landlock.PathAccess(landlock.AccessFSSet(ll.AccessFSRemoveFile), dir),
+	)
 }
 
 // startOpener starts an opener for the patterns, with its socket in dir, and
