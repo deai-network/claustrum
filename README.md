@@ -205,7 +205,8 @@ open.
 A small process, the opener, starts with the launch, outside the sandbox. It
 takes a name and a mode, checks them against the patterns, opens the device
 itself and hands over the open file. It confines itself to `/dev`, `/proc` and
-its socket as far as the kernel's Landlock can (see the limits), and it ends when the command's first process ends.
+its socket as far as the kernel's Landlock can (see the limits), and it ends when
+the command's first process ends.
 `with-devices` asks it through a seccomp filter on the program's calls that open
 a file; every other call, and every open that no pattern matches, is decided by
 the sandbox as without it.
@@ -239,7 +240,8 @@ command.
   one goes on answering), and it does not work for a program that uses seccomp
   notifications itself. Tracers that rely on seccomp
   (`strace --seccomp-bpf`, proot) do not see the program's opens.
-- Each open of a program under `with-devices` costs some tens of microseconds.
+- Each open of a program under `with-devices` costs some tens of microseconds,
+  and one that a pattern matches about 150.
 - Patterns cannot be combined with `--no-fs`.
 
 ### No path rules
