@@ -469,6 +469,84 @@ func TestServeHangingRequests(t *testing.T) {
 	}
 }
 
+// A request still waiting for a worker is not opened once its asker has gone.
+func TestServeForgetsAnAskerThatLeftTheQueue(t *testing.T) {
+	var running, peak, late atomic.Int32
+	release := make(chan struct{})
+	o := newOpener([]devPattern{mustPattern(t, "/dev/ful*", true)}, openerTestSecret)
+	fake := openerFakeOpen(&running, &peak, release)
+	o.open = func(ps []devPattern, path string, flags uint32) (int, syscall.Errno) {
+		if path == "/late" {
+			late.Add(1)
+		}
+		return fake(ps, path, flags)
+	}
+	sock := serveForTest(t, o)
+	var hung []int
+	for range maxWorkers {
+		c := dialOpener(t, sock)
+		if _, err := unix.Write(c, encodeRequest(openerTestSecret, 0, "/hang")); err != nil {
+			t.Fatal(err)
+		}
+		hung = append(hung, c)
+	}
+	for end := time.Now().Add(3 * time.Second); peak.Load() < maxWorkers && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	gone, err := unix.Socket(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Connect(gone, &unix.SockaddrUnix{Name: sock}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := unix.Write(gone, encodeRequest(openerTestSecret, 0, "/late")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	unix.Close(gone)
+	close(release)
+	for _, h := range hung {
+		openerAnswer(t, h)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if n := late.Load(); n != 0 {
+		t.Errorf("%d opens for an asker that had gone", n)
+	}
+}
+
+// Without the secret within 2 s a connection is closed; with it, it may rest.
+func TestServeClosesAConnectionWithoutTheSecret(t *testing.T) {
+	_, sock, _, _ := fakedOpener(t)
+	client := dialOpener(t, sock)
+	wantOpenerAnswer(t, client, 0, "/other", unix.ENXIO)
+	silent := dialOpener(t, sock)
+	start := time.Now()
+	if _, _, _, closed := openerAnswer(t, silent); !closed {
+		t.Error("the silent connection was answered")
+	}
+	if d := time.Since(start); d < 1500*time.Millisecond || d > 3*time.Second {
+		t.Errorf("closed after %v, want 2 s", d)
+	}
+	time.Sleep(500 * time.Millisecond)
+	wantOpenerAnswer(t, client, 0, "/other", unix.ENXIO)
+}
+
+// Why a second opener process could not be started reaches the caller.
+func TestStartOpenerSaysWhyTheFirstProcessFailed(t *testing.T) {
+	script := filepath.Join(t.TempDir(), "first")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'no second process' >&3\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := openerExe
+	openerExe = script
+	defer func() { openerExe = old }()
+	_, err := startOpener([]devPattern{mustPattern(t, "/dev/ful*", true)}, socketDir(t))
+	if err == nil || !strings.Contains(err.Error(), "no second process") {
+		t.Errorf("%v", err)
+	}
+}
+
 // ---- the opener's own confinement ----
 
 func TestConfineOpener(t *testing.T) {
@@ -763,6 +841,10 @@ func TestOpenerProcess(t *testing.T) {
 	}
 	if !strings.Contains(read("status"), "NoNewPrivs:\t1\n") {
 		t.Error("no_new_privs is not set")
+	}
+	// What plain ps and top show.
+	if comm := read("comm"); comm != "claustrum-dev\n" {
+		t.Errorf("command name %q", comm)
 	}
 	var st unix.Stat_t
 	if err := unix.Lstat(l.sock, &st); err != nil || st.Mode != unix.S_IFSOCK|0o600 {

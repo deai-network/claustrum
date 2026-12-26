@@ -88,12 +88,21 @@ func errnoOf(err error) syscall.Errno {
 // maxWorkers is how many requests are worked on at once; connections are not
 // limited.
 const (
-	// openerCommand is the private first argument; openerName what ps shows.
+	// openerCommand is the private first argument. openerName is what ps shows
+	// for the arguments, openerComm for the command (at most 15 bytes).
 	openerCommand = "claustrum-opener"
 	openerName    = "claustrum: devices"
+	openerComm    = "claustrum-dev"
 )
 
 const maxWorkers = 32
+
+// openerExe is what is started as the opener: claustrum itself.
+var openerExe = "/proc/self/exe"
+
+// secretWait is how long a connection has to show the secret; until it has, it
+// is no client and is closed. A client may then rest as long as it likes.
+const secretWait = 2 * time.Second
 
 // sendWait is how long an answer waits for an asker that does not read.
 const sendWait = 5 * time.Second
@@ -128,10 +137,17 @@ func (o *opener) serve(l *net.UnixListener) {
 func (o *opener) serveConn(c *net.UnixConn) {
 	defer c.Close()
 	b := make([]byte, maxRequest+1) // one more, so that a longer one shows
+	if err := c.SetReadDeadline(time.Now().Add(secretWait)); err != nil {
+		return
+	}
 	for {
 		// No room for control messages: descriptors sent here are dropped.
 		n, _, _, _, err := c.ReadMsgUnix(b, nil)
 		if err != nil || n == 0 || !o.handle(c, b[:n]) {
+			return
+		}
+		// handle goes on only for a request with the secret.
+		if err := c.SetReadDeadline(time.Time{}); err != nil {
 			return
 		}
 	}
@@ -161,9 +177,31 @@ func (o *opener) handle(c *net.UnixConn, request []byte) bool {
 	fd, errno := func() (int, syscall.Errno) {
 		o.workers <- struct{}{}
 		defer func() { <-o.workers }()
+		// The wait may have been long, and an open acts on a device.
+		if askerGone(c) {
+			return -1, unix.EACCES
+		}
 		return o.open(o.ps, path, flags)
 	}()
 	return send(c, errno, "", fd)
+}
+
+// askerGone reports whether the other end of c is closed, or cannot be asked.
+func askerGone(c *net.UnixConn) bool {
+	gone := true
+	raw, err := c.SyscallConn()
+	if err != nil {
+		return gone
+	}
+	raw.Control(func(fd uintptr) {
+		p := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLRDHUP}}
+		_, err := unix.Poll(p, 0)
+		for err == unix.EINTR {
+			_, err = unix.Poll(p, 0)
+		}
+		gone = err != nil || p[0].Revents&(unix.POLLRDHUP|unix.POLLHUP|unix.POLLERR|unix.POLLNVAL) != 0
+	})
+	return gone
 }
 
 // send writes one answer. A descriptor given to it is closed here, sent or not.
@@ -287,6 +325,9 @@ func startOpener(ps []devPattern, dir string) (env string, err error) {
 	// It ends as soon as it has started the opener itself. Waited for, so that
 	// the caller is left with no child.
 	if err := first.Wait(); err != nil {
+		if why, _ := io.ReadAll(io.LimitReader(ours, 4096)); len(why) > 0 {
+			return "", fmt.Errorf("the opener: %s", why)
+		}
 		return "", fmt.Errorf("starting the opener: %w", err)
 	}
 	if _, err := ours.Write(message); err != nil {
@@ -313,7 +354,7 @@ const openerReady = "ok\n"
 // descriptor 3, /dev/null as its standard ones and an empty environment.
 func openerProcess(config *os.File) *exec.Cmd {
 	return &exec.Cmd{
-		Path:       "/proc/self/exe",
+		Path:       openerExe,
 		Args:       []string{openerName, openerCommand},
 		Env:        []string{},
 		Dir:        "/",
@@ -339,6 +380,8 @@ func openerMain() int {
 		}
 		return 0
 	}
+	// Known limit: where claustrum is pid 1 or a subreaper, the second process
+	// still ends up its child, and so a child of what claustrum becomes.
 	// What the caller of claustrum had open goes no further than here.
 	err = unix.CloseRange(4, math.MaxUint32, unix.CLOSE_RANGE_CLOEXEC)
 	if err == nil {
@@ -353,9 +396,22 @@ func openerMain() int {
 	return 0
 }
 
+// nameProcess sets the command name that ps and top show, which would be "exe".
+// It names the first thread, whichever one this runs on. Only a name: a failure
+// is no reason not to serve.
+func nameProcess(name string) {
+	fd, err := unix.Open("/proc/self/comm", unix.O_WRONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	defer unix.Close(fd)
+	unix.Write(fd, []byte(name))
+}
+
 // runOpener makes the socket, confines this process and serves until the process
 // named in the config has ended, or until it is told to end.
 func runOpener(config *os.File) error {
+	nameProcess(openerComm)
 	var c openerConfig
 	if err := json.NewDecoder(config).Decode(&c); err != nil {
 		return err
