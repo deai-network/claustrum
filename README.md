@@ -224,8 +224,9 @@ command.
 - Opening a device again through `/proc/self/fd` is refused, and so are opens by
   32-bit programs, through `io_uring`, and by a program with another root or
   other mounts.
-- `with-devices` does not work inside `with-devices`, nor for a program that
-  uses seccomp notifications itself. Tracers that rely on seccomp
+- `with-devices` adds nothing inside `with-devices` (it says so, and the outer
+  one goes on answering), and it does not work for a program that uses seccomp
+  notifications itself. Tracers that rely on seccomp
   (`strace --seccomp-bpf`, proot) do not see the program's opens.
 - Each open of a program under `with-devices` costs some tens of microseconds.
 - Patterns cannot be combined with `--no-fs`.

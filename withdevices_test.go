@@ -1026,7 +1026,8 @@ func testInside(t *testing.T, b *bench) {
 	if out != "opener:"+video {
 		t.Errorf("stdout %q", out)
 	}
-	if !strings.HasPrefix(errOut, "claustrum: devices unavailable: ") || !strings.HasSuffix(errOut, "; running without them\n") || strings.Count(errOut, "\n") != 1 {
+	// The outer one still answers: the line does not say that devices are missing.
+	if !strings.HasPrefix(errOut, "claustrum: with-devices adds nothing here: ") || !strings.HasSuffix(errOut, "; running CMD as it is\n") || strings.Count(errOut, "\n") != 1 {
 		t.Errorf("stderr %q", errOut)
 	}
 }

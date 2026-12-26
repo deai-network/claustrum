@@ -54,6 +54,7 @@ var (
 const (
 	noSession  = "claustrum: no device patterns in this session; running CMD without them"
 	noDevices  = "claustrum: devices unavailable: %s; running without them\n"
+	noFilter   = "claustrum: with-devices adds nothing here: %s; running CMD as it is\n"
 	selfBinary = "/proc/self/exe"
 	// whichTimeout bounds the wait for the opener at the start.
 	whichTimeout = 5 // seconds
@@ -929,7 +930,8 @@ func programMain(args []string) int {
 		l, err = notifyFilter(openFilter())
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, noDevices, err)
+		// Not "without them": inside another with-devices that one still answers.
+		fmt.Fprintf(os.Stderr, noFilter, err)
 	} else {
 		// From here on an open by this thread waits for the supervisor, which
 		// answers once it has the listener.
