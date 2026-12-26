@@ -462,6 +462,7 @@ func TestWithDevices(t *testing.T) {
 		{"stopped and continued by another", testStopByAnother},
 		{"the supervisor ends", testSupervisorEnds},
 		{"a late continue", testLateContinue},
+		{"killed while stopped", testKilledStopped},
 		{"nobody answers", testNobody},
 		{"inside another", testInside},
 		{"deny-tcp", testWithDenyTCP},
@@ -908,6 +909,24 @@ func inState(t *testing.T, pid int, want byte) {
 		if time.Now().After(end) {
 			t.Fatalf("%d is not in state %c: %s", pid, want, stat)
 		}
+	}
+}
+
+// A program that ends while it is stopped ends with-devices too, though nobody
+// continues that.
+func testKilledStopped(t *testing.T, b *bench) {
+	r := b.start(sleeper)
+	prog, self := r.pid(), r.cmd.Process.Pid
+	unix.Kill(prog, unix.SIGSTOP)
+	var st syscall.WaitStatus
+	for !st.Stopped() {
+		if _, err := syscall.Wait4(self, &st, syscall.WUNTRACED, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unix.Kill(prog, unix.SIGKILL)
+	if st := r.wait(); !st.Signaled() || st.Signal() != unix.SIGKILL {
+		t.Errorf("ended %v", r.cmd.ProcessState)
 	}
 }
 

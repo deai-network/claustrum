@@ -549,6 +549,14 @@ func supervisorMain() int {
 			unix.Kill(pid, syscall.Signal(sig))
 		}
 	}
+	// wake continues with-devices if it stands stopped for the program, which
+	// has gone on or ended without it.
+	wake := func() {
+		if told && os.Getppid() == parent {
+			unix.Kill(parent, unix.SIGCONT)
+		}
+		told = false
+	}
 	// collect takes every change there is among the children, the adopted ones
 	// too. It runs in this loop, so that what with-devices sends is weighed
 	// against the program as it is now.
@@ -567,16 +575,15 @@ func supervisorMain() int {
 				out.Encode(report{What: reportStopped, Value: stops})
 			case status.Continued():
 				out.Encode(report{What: reportContinued})
-				if told && os.Getppid() == parent {
-					unix.Kill(parent, unix.SIGCONT) // continued by someone else
-				}
-				told = false
+				wake()
 			case status.Signaled():
 				ended = true
 				out.Encode(report{What: reportKilled, Value: int(status.Signal())})
+				wake()
 			default:
 				ended = true
 				out.Encode(report{What: reportExited, Value: status.ExitStatus()})
+				wake()
 			}
 		}
 	}
