@@ -1,9 +1,13 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 )
 
 // version is set via -ldflags at build time.
@@ -211,11 +215,23 @@ func run(argv []string) int {
 	}
 
 	// The opener starts outside the sandbox, so before anything is confined.
-	// Its address is not handed to CMD yet.
+	var devices, self string
 	if len(devPatterns) > 0 {
-		if _, err := startOpener(devPatterns, devDir); err != nil {
-			fmt.Fprintf(os.Stderr, "claustrum: devices unavailable: %v; running without them\n", err)
+		if devices, self, err = startDevices(devPatterns, devDir); err != nil {
+			fmt.Fprintf(os.Stderr, noDevices, err)
 		}
+	}
+	if devices != "" {
+		// Devices come and go in folders below /dev, which may not be there yet.
+		g.list = append(g.list, "/dev")
+		g.rox = append(g.rox, self) // so that with-devices can run inside
+		if r.pathUnix {
+			g.unix = append(g.unix, devDir) // the opener's socket
+		}
+	}
+	if err := setDeviceEnv(devices, self); err != nil {
+		fmt.Fprintf(os.Stderr, "claustrum: %v\n", err)
+		return exitExecFail
 	}
 
 	// The path rules and the scopes are one Landlock layer (applySandbox): a
@@ -242,4 +258,47 @@ func run(argv []string) int {
 		fmt.Fprintf(os.Stderr, "claustrum: %v\n", err)
 	}
 	return code
+}
+
+// startDevices starts the opener, where device patterns can work at all, and
+// returns where it answers and claustrum's own real path.
+func startDevices(ps []devPattern, dir string) (devices, self string, err error) {
+	if self, err = os.Executable(); err == nil {
+		self, err = filepath.EvalSymlinks(self)
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("claustrum's own file: %w", err)
+	}
+	// Asked of a process of its own: the trial installs a filter, and a thread of
+	// this one that kept it could not take the filter of --deny-tcp.
+	probe := exec.Command(selfBinary, "probe-devices")
+	probe.Env = []string{}
+	answer, err := probe.Output()
+	if err != nil {
+		return "", "", fmt.Errorf("asking the kernel: %w", err)
+	}
+	if why, no := strings.CutPrefix(strings.TrimSpace(string(answer)), "devices: unavailable: "); no {
+		return "", "", errors.New(why)
+	}
+	if devices, err = startOpener(ps, dir); err != nil {
+		return "", "", err
+	}
+	return devices, self, nil
+}
+
+// setDeviceEnv tells CMD where the opener is and where claustrum is. Without an
+// opener both variables are removed, also those the caller had set.
+func setDeviceEnv(devices, self string) error {
+	for _, v := range []struct{ name, value string }{{envDevices, devices}, {envSelf, self}} {
+		var err error
+		if devices == "" {
+			err = os.Unsetenv(v.name)
+		} else {
+			err = os.Setenv(v.name, v.value)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }

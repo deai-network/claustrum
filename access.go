@@ -26,6 +26,10 @@ const (
 	rwxSet = readRights | writeRights | execRight // --rwx
 )
 
+// listSet lists folders and nothing else: what a launch with device patterns gets
+// on /dev.
+const listSet = landlock.AccessFSSet(ll.AccessFSReadDir)
+
 // handledFS is the full set of rights the ruleset governs. Deliberately excludes
 // AccessFSIoctlDev so device ioctls remain unrestricted.
 const handledFS = roSet | roxSet | rwSet | rwxSet

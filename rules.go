@@ -12,6 +12,9 @@ type grants struct {
 	rox []string
 	rw  []string
 	rwx []string
+	// list are folders whose names, and those in the folders below, can be
+	// listed, and nothing more.
+	list []string
 	// unix are sockets, or folders of sockets, that stay reachable under
 	// --scope-unix. Left empty when the path socket right is not in use: the
 	// kernel rejects a rule for a right that is not handled.
@@ -47,6 +50,7 @@ func buildRules(g grants) []landlock.Rule {
 	add(roxSet, g.rox)
 	add(rwSet, g.rw)
 	add(rwxSet, g.rwx)
+	add(listSet, g.list)
 	for _, p := range g.unix {
 		rules = append(rules, landlock.PathAccess(unixSet, p).IgnoreIfMissing())
 	}
