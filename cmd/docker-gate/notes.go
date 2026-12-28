@@ -2,6 +2,11 @@
 
 package main
 
+import (
+	"slices"
+	"sync"
+)
+
 // Note is one notice. Kinds: "container-oom", "container-stopped",
 // "build-uncounted" (once per gate), "limit-failed" (MB: the wanted limit).
 type Note struct {
@@ -11,11 +16,36 @@ type Note struct {
 	MB   int    `json:"mb"`
 }
 
+// notesKept is how many notices are kept; the numbering goes on.
+const notesKept = 50
+
 // Notes keeps the notices, numbered from 1. Safe for simultaneous calls; the
 // zero value is ready.
-type Notes struct{}
+type Notes struct {
+	mu   sync.Mutex
+	last int // the number of the newest note
+	kept []Note
+}
 
-func (n *Notes) Add(kind, name string, mb int) { panic("not built") }
+func (n *Notes) Add(kind, name string, mb int) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.last++
+	n.kept = append(n.kept, Note{N: n.last, Kind: kind, Name: name, MB: mb})
+	if len(n.kept) > notesKept {
+		n.kept = slices.Delete(n.kept, 0, len(n.kept)-notesKept)
+	}
+}
 
-// Since returns the notices with N > k, at most the last 50.
-func (n *Notes) Since(k int) []Note { panic("not built") }
+// Since returns the notices with N > k, at most the last 50; never nil.
+func (n *Notes) Since(k int) []Note {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := []Note{}
+	for _, note := range n.kept {
+		if note.N > k {
+			out = append(out, note)
+		}
+	}
+	return out
+}
