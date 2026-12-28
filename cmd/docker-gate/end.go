@@ -44,7 +44,7 @@ func End(record string, grace, limit time.Duration) (any, error) {
 	grace = max(0, min(grace, time.Until(left)-2*time.Second))
 
 	earlier := make(chan earlierResult, 1)
-	go func() { earlier <- clearEarlier(ctx, record, grace) }()
+	go func() { earlier <- clearEarlier(ctx, record, grace, true) }()
 	sweep := &sweep{}
 	done := make(chan struct{})
 	go func() {
@@ -65,6 +65,9 @@ func End(record string, grace, limit time.Duration) (any, error) {
 		case <-time.After(limit / 20):
 			old.left = []string{"containers of an earlier run"}
 		}
+	}
+	if privateDir(r.Dir) == nil {
+		noteInLog(r.Dir, old.failures...)
 	}
 	ended, remaining, listed, clean := sweep.result()
 	if !listed {
@@ -122,14 +125,22 @@ type earlierResult struct {
 }
 
 // clearEarlier removes what the earlier records name, side by side, and the
-// records of which nothing is left.
-func clearEarlier(ctx context.Context, record string, grace time.Duration) earlierResult {
+// records of which nothing is left. dropGone ("end"): a record whose socket is
+// no longer there at all is removed too, since nothing would ever clear it.
+func clearEarlier(ctx context.Context, record string, grace time.Duration, dropGone bool) earlierResult {
 	var out earlierResult
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for _, path := range earlierRecords(record) {
 		r, err := readRecord(path)
 		if err != nil {
+			continue
+		}
+		if _, err := os.Stat(r.Upstream); dropGone && errors.Is(err, fs.ErrNotExist) {
+			os.Remove(path)
+			mu.Lock()
+			out.failures = append(out.failures, "there is no "+r.Upstream+" any more: what an earlier run left there is forgotten")
+			mu.Unlock()
 			continue
 		}
 		wg.Add(1)

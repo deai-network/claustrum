@@ -184,6 +184,7 @@ func TestAnEarlierSocketThatCannotBeReachedIsTriedAgain(t *testing.T) {
 	for _, by := range []string{"start", "end"} {
 		e, before := moved(t)
 		before.down()
+		dead := deadSocket(t, before.socket)
 		e.mustStart()
 		if r, _ := readRecord(e.o.Record); r.Upstream != e.f.socket {
 			t.Fatal("the new record", r)
@@ -207,6 +208,7 @@ func TestAnEarlierSocketThatCannotBeReachedIsTriedAgain(t *testing.T) {
 				t.Error("the record is gone", err)
 			}
 		}
+		dead()
 		before.up()
 		var m map[string]any
 		if by == "start" {
@@ -252,6 +254,55 @@ func TestEndGivesTheEarlierSocketItsTime(t *testing.T) {
 		}
 		if !strings.HasPrefix(got, want) || before.get("db").Status != "" {
 			t.Error(away, got, before.get("db").Status)
+		}
+	}
+}
+
+// deadSocket leaves a socket at path that nobody answers; remove takes it away.
+func deadSocket(t *testing.T, path string) (remove func()) {
+	t.Helper()
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+	l.Close()
+	return func() { os.Remove(path) }
+}
+
+func TestEndDropsTheRecordOfAnEarlierSocketThatIsGone(t *testing.T) {
+	for _, stays := range []bool{false, true} {
+		f := newFakeDocker(t)
+		r := record(t, f)
+		rec, err := readRecord(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Mkdir(rec.Dir, 0o700)
+		gone := filepath.Join(shortDir(t), "no")
+		old := gateRecord{V: 1, Dir: rec.Dir, Label: "v", Upstream: gone}
+		if err := writeRecord(earlierPath(r, old), old); err != nil {
+			t.Fatal(err)
+		}
+		want := `{"ok":true,"ended":[],"left":[]}`
+		if stays { // something else keeps D, and with it the log
+			f.add(ofTask("stuck", 256))
+			f.fail("DELETE", "/containers/*", 500, "busy")
+			want = `{"ok":true,"ended":[],"left":["stuck"]}`
+		}
+		if got := line(End(r, 0, time.Second)); got != want {
+			t.Error(stays, got)
+		}
+		if left := earlierRecords(r); len(left) != 0 {
+			t.Error(stays, "kept", left)
+		}
+		if stays {
+			b, _ := os.ReadFile(filepath.Join(rec.Dir, logFile))
+			if strings.Count(string(b), "\n") != 1 || !strings.Contains(string(b), gone) {
+				t.Errorf("log: %q", b)
+			}
+		} else if _, err := os.Stat(r); !os.IsNotExist(err) {
+			t.Error("the record stays", err)
 		}
 	}
 }

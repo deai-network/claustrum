@@ -112,7 +112,7 @@ func Start(o StartOptions) (any, error) {
 	}
 	if !o.Keep {
 		some, stop := context.WithTimeout(ctx, earlierWait)
-		old := clearEarlier(some, o.Record, 0)
+		old := clearEarlier(some, o.Record, 0, false)
 		stop()
 		ended = append(ended, old.ended...)
 		noteInLog(o.Dir, old.failures...)
