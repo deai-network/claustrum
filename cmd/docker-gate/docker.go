@@ -5,8 +5,20 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
 	"time"
 )
+
+// taskLabel marks what was made through a gate; its value names the task.
+const taskLabel = "optio.task"
 
 // Container is what an inspect says. ID is always the full one: requests carry
 // names and short ids, the ledger's key is this.
@@ -19,17 +31,222 @@ type Container struct {
 	StartedAt               time.Time
 }
 
-// Docker is the real Docker behind the gate.
+// Docker is the real Docker behind the gate. label is the value of the label
+// optio.task, as Gate.Label is.
 type Docker interface {
 	Inspect(ctx context.Context, idOrName string) (*Container, error) // nil, nil: none
 	Of(ctx context.Context, label string) ([]Container, error)        // all states, each inspected
 	Stop(ctx context.Context, id string, grace time.Duration) error
 	Remove(ctx context.Context, id string) error // force, volumes stay
 	RemoveNetworks(ctx context.Context, label string) error
-	Events(ctx context.Context, label string) (<-chan Event, error) // closed when Docker goes
+	// Events gives the events of the task's containers from the time it returns;
+	// the channel is closed when Docker goes, or ctx ends. Action is Docker's
+	// without what follows a ":" ("exec_start", "health_status").
+	Events(ctx context.Context, label string) (<-chan Event, error)
 }
 
 // Event is one event of a container.
 type Event struct{ Action, ID, Name string }
 
-func NewDocker(socket string) Docker { panic("not built") }
+// dialUnix connects to a unix socket, whatever address is asked for.
+func dialUnix(socket string) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+	}
+}
+
+type docker struct{ client *http.Client }
+
+// NewDocker talks to the Docker that listens on socket.
+func NewDocker(socket string) Docker {
+	return docker{&http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: dialUnix(socket)}}}
+}
+
+// statusError is an answer of Docker that says no.
+type statusError struct {
+	status  int
+	message string
+}
+
+func (e statusError) Error() string { return fmt.Sprintf("docker: %d %s", e.status, e.message) }
+
+// is reports whether err is an answer of Docker with one of these statuses.
+func is(err error, statuses ...int) bool {
+	var s statusError
+	if !errors.As(err, &s) {
+		return false
+	}
+	for _, status := range statuses {
+		if s.status == status {
+			return true
+		}
+	}
+	return false
+}
+
+// call asks Docker. path is not encoded. An answer of 300 or more is a
+// statusError; otherwise the caller closes the body.
+func (d docker) call(ctx context.Context, method, path string, query url.Values) (*http.Response, error) {
+	u := url.URL{Scheme: "http", Host: "docker", Path: path, RawQuery: query.Encode()}
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := d.client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < 300 {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	var m struct{ Message string }
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	json.Unmarshal(b, &m)
+	return nil, statusError{resp.StatusCode, m.Message}
+}
+
+// read decodes the answer into out; a nil out: the answer doesn't matter.
+func (d docker) read(ctx context.Context, method, path string, query url.Values, out any) error {
+	resp, err := d.call(ctx, method, path, query)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if out == nil {
+		io.Copy(io.Discard, resp.Body)
+		return nil
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+// megabytes rounds up.
+func megabytes(bytes int64) int {
+	mb := bytes >> 20
+	if bytes&(1<<20-1) != 0 {
+		mb++
+	}
+	return int(mb)
+}
+
+func (d docker) Inspect(ctx context.Context, idOrName string) (*Container, error) {
+	var in struct {
+		ID, Name string
+		Config   struct{ Labels map[string]string }
+		State    struct {
+			Status    string
+			StartedAt time.Time
+		}
+		HostConfig struct {
+			Memory, MemoryReservation int64
+			AutoRemove                bool
+		}
+	}
+	err := d.read(ctx, "GET", "/containers/"+idOrName+"/json", nil, &in)
+	if is(err, http.StatusNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if in.ID == "" {
+		return nil, errors.New("docker: an inspect without an id")
+	}
+	return &Container{ID: in.ID, Name: strings.TrimPrefix(in.Name, "/"), Status: in.State.Status,
+		Labels: in.Config.Labels, MemoryMB: megabytes(in.HostConfig.Memory),
+		ReservationMB: megabytes(in.HostConfig.MemoryReservation), AutoRemove: in.HostConfig.AutoRemove,
+		NeverStarted: in.State.StartedAt.IsZero(), StartedAt: in.State.StartedAt}, nil
+}
+
+func labelFilter(label string, more map[string][]string) url.Values {
+	f := map[string][]string{"label": {taskLabel + "=" + label}}
+	for k, v := range more {
+		f[k] = v
+	}
+	b, _ := json.Marshal(f)
+	return url.Values{"filters": {string(b)}}
+}
+
+func (d docker) Of(ctx context.Context, label string) ([]Container, error) {
+	q := labelFilter(label, nil)
+	q.Set("all", "1")
+	var list []struct{ ID string }
+	if err := d.read(ctx, "GET", "/containers/json", q, &list); err != nil {
+		return nil, err
+	}
+	var out []Container
+	for _, one := range list {
+		c, err := d.Inspect(ctx, one.ID)
+		if err != nil {
+			return nil, err
+		}
+		if c != nil { // else gone since the list
+			out = append(out, *c)
+		}
+	}
+	return out, nil
+}
+
+// Stop: one that is stopped already (304) or gone (404) is no error.
+func (d docker) Stop(ctx context.Context, id string, grace time.Duration) error {
+	err := d.read(ctx, "POST", "/containers/"+id+"/stop", url.Values{"t": {strconv.Itoa(int(grace / time.Second))}}, nil)
+	if is(err, http.StatusNotModified, http.StatusNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (d docker) Remove(ctx context.Context, id string) error {
+	err := d.read(ctx, "DELETE", "/containers/"+id, url.Values{"force": {"1"}}, nil)
+	if is(err, http.StatusNotFound) {
+		return nil
+	}
+	return err
+}
+
+// RemoveNetworks tries every one and says what stayed.
+func (d docker) RemoveNetworks(ctx context.Context, label string) error {
+	var list []struct{ ID string }
+	if err := d.read(ctx, "GET", "/networks", labelFilter(label, nil), &list); err != nil {
+		return err
+	}
+	var errs []error
+	for _, n := range list {
+		if err := d.read(ctx, "DELETE", "/networks/"+n.ID, nil, nil); err != nil && !is(err, http.StatusNotFound) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (d docker) Events(ctx context.Context, label string) (<-chan Event, error) {
+	resp, err := d.call(ctx, "GET", "/events", labelFilter(label, map[string][]string{"type": {"container"}}))
+	if err != nil {
+		return nil, err
+	}
+	out := make(chan Event, 64)
+	go func() {
+		defer close(out)
+		defer resp.Body.Close()
+		dec := json.NewDecoder(resp.Body)
+		for {
+			var in struct {
+				Action string
+				Actor  struct {
+					ID         string
+					Attributes map[string]string
+				}
+			}
+			if dec.Decode(&in) != nil {
+				return
+			}
+			action, _, _ := strings.Cut(in.Action, ":")
+			select {
+			case out <- Event{Action: action, ID: in.Actor.ID, Name: in.Actor.Attributes["name"]}:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+	return out, nil
+}
