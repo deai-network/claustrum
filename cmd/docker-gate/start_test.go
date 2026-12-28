@@ -405,3 +405,19 @@ func TestAnotherProgramNamingTheFolderIsNeverKilled(t *testing.T) {
 		t.Fatal("it was killed")
 	}
 }
+
+func TestStartDoesNotWaitForSlowStops(t *testing.T) {
+	e := newEnv(t)
+	e.o.Keep = true
+	for _, name := range []string{"a", "b", "c"} {
+		e.f.add(ofTask(name, 8192))
+	}
+	release := e.f.hold("POST", "/containers/*/stop")
+	begin := time.Now()
+	e.mustStart()
+	if took := time.Since(begin); took > 8*time.Second {
+		t.Error("took", took)
+	}
+	release()
+	eventually(t, "stopped", func() bool { return e.f.get("a").Status == "exited" && e.f.get("c").Status == "exited" })
+}
