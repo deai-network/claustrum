@@ -1,0 +1,426 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+)
+
+func newTestLedger(budget, use int) (*Ledger, *fakeLimiter) {
+	l := &fakeLimiter{use: use, agent: budget}
+	return NewLedger(budget, l), l
+}
+
+func mustBegin(t *testing.T, l *Ledger, id string, mb int) *Claim {
+	t.Helper()
+	c, err := l.Begin(id, id, mb)
+	if err != nil {
+		t.Fatalf("Begin(%s, %d): %v", id, mb, err)
+	}
+	return c
+}
+
+func take(t *testing.T, l *Ledger, id string, mb int) {
+	t.Helper()
+	mustBegin(t, l, id, mb).Done(true)
+}
+
+func refused(t *testing.T, err error, code string) *Refusal {
+	t.Helper()
+	var r *Refusal
+	if !errors.As(err, &r) {
+		t.Fatalf("want a refusal %q, got %v", code, err)
+	}
+	if r.Code != code {
+		t.Fatalf("code %q, want %q (%s)", r.Code, code, r.Text)
+	}
+	return r
+}
+
+// check looks at what the ledger says and what the limit was set to.
+func check(t *testing.T, l *Ledger, lim *fakeLimiter, held, agent int) {
+	t.Helper()
+	s := l.Snapshot()
+	sum := 0
+	for _, h := range s.Held {
+		sum += h.MB
+	}
+	if sum != held || s.AgentMB != s.BudgetMB-held || lim.agentMB() != agent {
+		t.Fatalf("held %d, agentMB %d, limit %d; want held %d, limit %d (calls %v)",
+			sum, s.AgentMB, lim.agentMB(), held, agent, lim.calls())
+	}
+}
+
+func TestTheAgentsLimitGoesDownBeforeTheContainerIsTaken(t *testing.T) {
+	l, lim := newTestLedger(4096, 100)
+	entered, release := make(chan int), make(chan struct{})
+	lim.onSet = func(mb int) { entered <- mb; <-release }
+	got := make(chan error)
+	go func() { _, err := l.Begin("a", "db", 1024); got <- err }()
+	if mb := <-entered; mb != 3072 {
+		t.Fatalf("limit set to %d", mb)
+	}
+	select {
+	case <-got:
+		t.Fatal("Begin answered before the limit was set")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	if err := <-got; err != nil {
+		t.Fatal(err)
+	}
+	check(t, l, lim, 1024, 3072)
+}
+
+func TestTwoStartsAtOnceNeverShareAShare(t *testing.T) {
+	l, lim := newTestLedger(1024, 0)
+	lim.onSet = func(int) { time.Sleep(5 * time.Millisecond) } // a slow command
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	taken := 0
+	for i := range 100 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := l.Begin(fmt.Sprint(i), "c", 256)
+			if err != nil {
+				return
+			}
+			c.Done(true)
+			mu.Lock()
+			taken++
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	if taken != 3 {
+		t.Fatalf("%d taken", taken)
+	}
+	check(t, l, lim, 768, 256)
+}
+
+func TestAStartIsRefusedWhenTheAgentUsesTheMemory(t *testing.T) {
+	l, lim := newTestLedger(2048, 1500)
+	_, err := l.Begin("a", "db", 512)
+	refused(t, err, "no-room")
+	if len(lim.calls()) != 0 {
+		t.Fatalf("limit touched: %v", lim.calls())
+	}
+	check(t, l, lim, 0, 2048)
+}
+
+func TestTheRefusalSaysWhatIsFree(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	take(t, l, "a", 2048)
+	lim.change(func(f *fakeLimiter) { f.use = 1536 })
+	_, err := l.Begin("b", "web", 1024)
+	want := "optio: this container needs 1024 MB, but only 341 MB of this task's memory budget (4096 MB) are free: " +
+		"containers hold 2048 MB, the agent and its programs use 1536 MB. Name a smaller limit with --memory " +
+		"(in compose: mem_limit), or stop another container. If the container was created already, remove it " +
+		"before you use its name again."
+	if got := refused(t, err, "no-room").Text; got != want {
+		t.Fatalf("text:\n%s", got)
+	}
+	_, err = l.Begin("b", "web", 342)
+	refused(t, err, "no-room")
+	take(t, l, "b", 341)
+}
+
+func TestUseThatCannotBeToldIsRefused(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	lim.useErr = errors.New("gone")
+	_, err := l.Begin("a", "db", 512)
+	refused(t, err, "use-unknown")
+	refused(t, l.Seen(Held{ID: "b", MB: 512}, true), "use-unknown")
+	if ex := l.Recount([]Held{{ID: "c", MB: 512}}); len(ex) != 1 {
+		t.Fatalf("excess %v", ex)
+	}
+	check(t, l, lim, 0, 4096)
+}
+
+func TestAFailedLoweringTakesNothing(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	lim.setErr = errors.New("no")
+	_, err := l.Begin("a", "db", 1024)
+	refused(t, err, "limit-failed")
+	check(t, l, lim, 0, 4096)
+	// The command may have got half way: Retry sets what holds.
+	lim.change(func(f *fakeLimiter) { f.setErr = nil })
+	l.Retry()
+	if got := lim.calls(); !slices.Equal(got, []int{3072, 4096}) {
+		t.Fatalf("calls %v", got)
+	}
+}
+
+func TestAFailedRaisingIsRepeatedByRetry(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	take(t, l, "a", 1024)
+	l.Retry()
+	lim.change(func(f *fakeLimiter) { f.setErr = errors.New("no") })
+	if err := l.Seen(Held{ID: "a"}, false); err != nil {
+		t.Fatal(err)
+	}
+	check(t, l, lim, 0, 3072)
+	l.Retry() // fails again, stays to be done
+	lim.change(func(f *fakeLimiter) { f.setErr = nil })
+	l.Retry()
+	l.Retry()
+	check(t, l, lim, 0, 4096)
+	if got := lim.calls(); !slices.Equal(got, []int{3072, 4096, 4096, 4096}) {
+		t.Fatalf("calls %v", got)
+	}
+}
+
+func TestDefault(t *testing.T) {
+	for _, c := range []struct{ budget, reservation, want int }{
+		{512, 0, 256}, {4096, 0, 1024}, {16384, 0, 2048}, {4096, 1500, 1500}, {16384, 3000, 3000},
+	} {
+		l, _ := newTestLedger(c.budget, 0)
+		if got := l.DefaultMB(c.reservation); got != c.want {
+			t.Errorf("budget %d, reservation %d: %d, want %d", c.budget, c.reservation, got, c.want)
+		}
+	}
+}
+
+func TestABudgetOf511NeverFitsAContainer(t *testing.T) {
+	l, lim := newTestLedger(511, 0)
+	refused(t, l.CanEverFit(l.DefaultMB(0)), "no-room")
+	_, err := l.Begin("a", "db", l.DefaultMB(0))
+	refused(t, err, "no-room")
+	check(t, l, lim, 0, 511)
+	l, _ = newTestLedger(512, 1000)
+	if err := l.CanEverFit(256); err != nil { // use and what is held don't matter
+		t.Fatal(err)
+	}
+}
+
+func TestALateEndDoesNotFreeAnOpenClaim(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	c := mustBegin(t, l, "a", 1024)
+	l.Seen(Held{ID: "a"}, false)
+	if ex := l.Recount(nil); len(ex) != 0 {
+		t.Fatalf("excess %v", ex)
+	}
+	check(t, l, lim, 1024, 3072)
+	c.Done(true)
+	c.Done(false) // a second end says nothing
+	check(t, l, lim, 1024, 3072)
+}
+
+func TestAFailedStartTakesNothing(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	mustBegin(t, l, "a", 1024).Done(false)
+	check(t, l, lim, 0, 4096)
+}
+
+func TestAFailedUnpauseKeepsTheShareItHeld(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	take(t, l, "a", 1024)
+	mustBegin(t, l, "a", 1024).Done(false)
+	check(t, l, lim, 1024, 3072)
+}
+
+func TestTwoClaimsOfOneContainer(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	a := mustBegin(t, l, "a", 1024)
+	b := mustBegin(t, l, "a", 2048)
+	check(t, l, lim, 2048, 2048)
+	a.Done(true)
+	check(t, l, lim, 2048, 2048)
+	b.Done(false)
+	check(t, l, lim, 1024, 3072)
+}
+
+func TestARunningContainerWithoutAShareIsTakenOrRefused(t *testing.T) {
+	l, lim := newTestLedger(2048, 0)
+	if err := l.Seen(Held{ID: "a", Name: "db", MB: 1024, State: "running"}, true); err != nil {
+		t.Fatal(err)
+	}
+	check(t, l, lim, 1024, 1024)
+	refused(t, l.Seen(Held{ID: "b", MB: 1024, State: "running"}, true), "no-room")
+	refused(t, l.Seen(Held{ID: "c", MB: 0, State: "running"}, true), "no-limit")
+	check(t, l, lim, 1024, 1024)
+	lim.change(func(f *fakeLimiter) { f.setErr = errors.New("no") })
+	refused(t, l.Seen(Held{ID: "d", MB: 256, State: "running"}, true), "limit-failed")
+	if s := l.Snapshot(); len(s.Held) != 1 || s.Held[0].Name != "db" || s.Held[0].State != "running" {
+		t.Fatalf("held %+v", s.Held)
+	}
+}
+
+func TestSeenFollowsTheSizeAnInspectSays(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	take(t, l, "a", 1024)
+	if err := l.Seen(Held{ID: "a", MB: 512, State: "paused"}, true); err != nil {
+		t.Fatal(err)
+	}
+	check(t, l, lim, 512, 3584)
+	if err := l.Seen(Held{ID: "a", MB: 2048}, true); err != nil {
+		t.Fatal(err)
+	}
+	check(t, l, lim, 2048, 2048)
+	refused(t, l.Seen(Held{ID: "a", MB: 4000}, true), "no-room")
+	check(t, l, lim, 2048, 2048)
+}
+
+func TestRecountNeverSqueezesBelowUse(t *testing.T) {
+	l, lim := newTestLedger(4096, 2000) // the agent's limit must stay >= 2223
+	ex := l.Recount([]Held{{ID: "a", MB: 1024}, {ID: "b", MB: 1024}})
+	if len(ex) != 1 {
+		t.Fatalf("excess %v", ex)
+	}
+	check(t, l, lim, 1024, 3072)
+}
+
+func TestRecountNamesTheNewestAsExcess(t *testing.T) {
+	l, lim := newTestLedger(2048, 0)
+	take(t, l, "gone", 512)
+	at := func(s int) time.Time { return time.Unix(int64(s), 0) }
+	ex := l.Recount([]Held{
+		{ID: "new", MB: 768, Started: at(30)},
+		{ID: "old", MB: 1024, Started: at(10)},
+		{ID: "newest", MB: 512, Started: at(40)},
+		{ID: "mid", MB: 768, Started: at(20)},
+	})
+	var names []string
+	for _, h := range ex {
+		names = append(names, h.ID)
+	}
+	if !slices.Equal(names, []string{"newest", "new"}) {
+		t.Fatalf("excess %v", names)
+	}
+	check(t, l, lim, 1792, 256)
+	// Held ones stay, whatever their age.
+	if ex := l.Recount([]Held{{ID: "old", MB: 1024}, {ID: "mid", MB: 768}}); len(ex) != 0 {
+		t.Fatalf("excess %v", ex)
+	}
+	check(t, l, lim, 1792, 256)
+}
+
+func TestRecountSetsTheLimitAlsoWhenNothingChanged(t *testing.T) {
+	l, lim := newTestLedger(2048, 0)
+	l.Recount(nil)
+	if got := lim.calls(); !slices.Equal(got, []int{2048}) {
+		t.Fatalf("calls %v", got)
+	}
+}
+
+func TestRecountWithAFailedCommandTakesNothingNew(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	take(t, l, "a", 1024)
+	lim.change(func(f *fakeLimiter) { f.setErr = errors.New("no") })
+	ex := l.Recount([]Held{{ID: "a", MB: 2048}, {ID: "b", MB: 512}})
+	if len(ex) != 2 {
+		t.Fatalf("excess %v", ex)
+	}
+	check(t, l, lim, 1024, 3072)
+}
+
+func TestSetBudgetBelowWhatIsHeldIsRefused(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	take(t, l, "a", 1024)
+	refused(t, l.SetBudget(1279), "held")
+	check(t, l, lim, 1024, 3072)
+	if err := l.SetBudget(1280); err != nil {
+		t.Fatal(err)
+	}
+	check(t, l, lim, 1024, 256)
+}
+
+func TestAFailedSetBudgetKeepsTheOldOne(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	lim.setErr = errors.New("no")
+	refused(t, l.SetBudget(8192), "limit-failed")
+	if l.Snapshot().BudgetMB != 4096 {
+		t.Fatal("budget changed")
+	}
+	// Half way up would be above the old budget: set back at once, and again later.
+	lim.change(func(f *fakeLimiter) { f.setErr = nil })
+	l.Retry()
+	if got := lim.calls(); !slices.Equal(got, []int{8192, 4096, 4096}) {
+		t.Fatalf("calls %v", got)
+	}
+}
+
+func TestGrowingLowersTheAgentFirstShrinkingRaisesItLast(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	take(t, l, "a", 1024)
+	c := mustBegin(t, l, "a", 2048)
+	check(t, l, lim, 2048, 2048)
+	c.Done(true)
+	c = mustBegin(t, l, "a", 512)
+	check(t, l, lim, 2048, 2048)
+	c.Done(true)
+	check(t, l, lim, 512, 3584)
+}
+
+// Many callers at once, commands that fail halfway or all the way: the limit that
+// may be in force plus what Docker may have been allowed never passes the budget.
+func TestTheSumNeverPassesTheBudget(t *testing.T) {
+	const budget = 2048
+	lim := &flakyLimiter{limit: budget}
+	l := NewLedger(budget, lim)
+	var wg sync.WaitGroup
+	for w := range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			id := fmt.Sprint(w)
+			for range 100 {
+				mb := 64 + rand.IntN(512)
+				c, err := l.Begin(id, id, mb)
+				if err != nil {
+					continue
+				}
+				lim.running(id, mb) // Docker has it now
+				c.Done(true)
+				lim.running(id, 0)
+				l.Seen(Held{ID: id}, false)
+				l.Retry()
+			}
+		}()
+	}
+	wg.Wait()
+	if lim.worst > budget {
+		t.Fatalf("limit + containers reached %d of %d", lim.worst, budget)
+	}
+}
+
+// flakyLimiter fails every third call, after having applied every other of those.
+type flakyLimiter struct {
+	mu                   sync.Mutex
+	n, limit, sum, worst int
+	conts                map[string]int
+}
+
+func (f *flakyLimiter) SetAgentMB(mb int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.n++
+	if f.n%3 == 0 {
+		if f.n%2 == 0 {
+			f.limit = mb
+			f.worst = max(f.worst, f.limit+f.sum)
+		}
+		return errors.New("flaky")
+	}
+	f.limit = mb
+	f.worst = max(f.worst, f.limit+f.sum)
+	return nil
+}
+
+func (f *flakyLimiter) UseMB() (int, error) { return 0, nil }
+
+func (f *flakyLimiter) running(id string, mb int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.conts == nil {
+		f.conts = map[string]int{}
+	}
+	f.sum += mb - f.conts[id]
+	f.conts[id] = mb
+	f.worst = max(f.worst, f.limit+f.sum)
+}

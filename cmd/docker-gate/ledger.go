@@ -2,7 +2,16 @@
 
 package main
 
-import "time"
+import (
+	"cmp"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+)
+
+// agentMinMB always stays with the agent.
+const agentMinMB = 256
 
 // Limiter sets the agent's own limit and says what the agent uses.
 type Limiter interface {
@@ -29,12 +38,47 @@ func (r *Refusal) Error() string { return r.Text }
 // Begin, Seen and Recount.
 
 // Ledger is safe for simultaneous calls.
-type Ledger struct{}
+//
+// Held at every moment, also when a command fails halfway: the agent's limit plus
+// all shares is at most the budget. One lock is held over every change, the
+// limit command and the usage command included, so a slow command lets nobody
+// through on old figures (Snapshot waits too, commandLimit per command at most).
+// A share is in the books only once the limit was lowered for it, and the limit
+// is raised only after a share has left them.
+type Ledger struct {
+	mu     sync.Mutex
+	budget int
+	lim    Limiter
+	shares map[string]*share
+	// dirty: a command failed, so the limit may not be budget - held. It is
+	// never above it for long: Retry sets it.
+	dirty bool
+}
+
+// share is what one container holds: the larger of what it holds for good and
+// what its open claims ask for.
+type share struct {
+	info      Held // ID, Name, Started, State
+	committed int  // 0: nothing but open claims
+	claims    map[*Claim]struct{}
+}
+
+func (s *share) mb() int {
+	mb := s.committed
+	for c := range s.claims {
+		mb = max(mb, c.mb)
+	}
+	return mb
+}
 
 // Claim is held by a request that starts, restarts, unpauses or resizes, from
 // before Docker is asked until it has answered. While a claim is open, no event
 // and no recount frees that id's share.
-type Claim struct{}
+type Claim struct {
+	l  *Ledger
+	id string
+	mb int
+}
 
 // Snapshot is the ledger at one moment.
 type Snapshot struct {
@@ -42,35 +86,292 @@ type Snapshot struct {
 	Held              []Held
 }
 
-func NewLedger(budgetMB int, lim Limiter) *Ledger { panic("not built") }
+// NewLedger does not touch the limit: that is at most the budget already, or
+// the first Recount sets it.
+func NewLedger(budgetMB int, lim Limiter) *Ledger {
+	return &Ledger{budget: budgetMB, lim: lim, shares: map[string]*share{}}
+}
 
-// DefaultMB is the limit of a container that names none.
-func (l *Ledger) DefaultMB(reservationMB int) int { panic("not built") }
+// DefaultMB is the limit of a container that names none: a quarter of the
+// budget, 256 to 2048 MB, and at least its reservation.
+func (l *Ledger) DefaultMB(reservationMB int) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return max(min(max(l.budget/4, 256), 2048), reservationMB)
+}
 
 // CanEverFit refuses (*Refusal) what would not fit with nothing else held.
-func (l *Ledger) CanEverFit(mb int) error { panic("not built") }
+func (l *Ledger) CanEverFit(mb int) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if mb <= l.budget-agentMinMB {
+		return nil
+	}
+	return &Refusal{Code: "no-room", Text: fmt.Sprintf("optio: this container needs %d MB, but at most %d MB "+
+		"of this task's memory budget (%d MB) can go to containers: %d MB always stay with the agent. "+
+		"Name a smaller limit with --memory (in compose: mem_limit).",
+		mb, max(l.budget-agentMinMB, 0), l.budget, agentMinMB)}
+}
+
+// held is the sum of all shares. l.mu is held.
+func (l *Ledger) held() int {
+	sum := 0
+	for _, s := range l.shares {
+		sum += s.mb()
+	}
+	return sum
+}
+
+// room is the test of every share: may this container hold mb in all? It does
+// not change anything. l.mu is held.
+func (l *Ledger) room(id string, mb int) error {
+	if mb <= 0 {
+		return &Refusal{Code: "no-limit", Text: "optio: this container has no memory limit, so it can't be " +
+			"counted in this task's memory budget. Remove it and create it again."}
+	}
+	has := 0
+	if s := l.shares[id]; s != nil {
+		has = s.mb()
+	}
+	if mb <= has {
+		return nil
+	}
+	use, err := l.lim.UseMB()
+	if err != nil {
+		return &Refusal{Code: "use-unknown", Text: "optio: how much of this task's memory budget the agent " +
+			"uses can't be told right now, so no container is started or made larger. Try again."}
+	}
+	others := l.held() - has
+	// The agent keeps A' >= agentMinMB with 0.9 * A' >= use.
+	keep := max(agentMinMB, (use*10+8)/9)
+	free := l.budget - others - keep
+	if mb <= free {
+		return nil
+	}
+	return &Refusal{Code: "no-room", Text: fmt.Sprintf("optio: this container needs %d MB, but only %d MB of this "+
+		"task's memory budget (%d MB) are free: containers hold %d MB, the agent and its programs use %d MB. "+
+		"Name a smaller limit with --memory (in compose: mem_limit), or stop another container. If the "+
+		"container was created already, remove it before you use its name again.",
+		mb, max(free, 0), l.budget, others, use)}
+}
+
+// apply sets the agent's limit to what the books leave it. l.mu is held.
+func (l *Ledger) apply() error {
+	err := l.lim.SetAgentMB(l.budget - l.held())
+	l.dirty = err != nil
+	return err
+}
+
+var errNotLowered = &Refusal{Code: "limit-failed", Text: "optio: the agent's memory limit could not be " +
+	"lowered to make room, so this container is not started or made larger."}
+
+// entry finds or makes the share of h.ID and notes what h says about it.
+func (l *Ledger) entry(h Held) *share {
+	s := l.shares[h.ID]
+	if s == nil {
+		s = &share{info: Held{ID: h.ID}, claims: map[*Claim]struct{}{}}
+		l.shares[h.ID] = s
+	}
+	if h.Name != "" {
+		s.info.Name = h.Name
+	}
+	if h.State != "" {
+		s.info.State = h.State
+	}
+	if !h.Started.IsZero() {
+		s.info.Started = h.Started
+	}
+	return s
+}
+
+// drop forgets a share that holds nothing.
+func (l *Ledger) drop(id string) {
+	if s := l.shares[id]; s != nil && s.committed == 0 && len(s.claims) == 0 {
+		delete(l.shares, id)
+	}
+}
 
 // Begin claims mb for the container, or refuses (*Refusal). A new share or a
 // larger one: the agent's limit goes down first.
-func (l *Ledger) Begin(id, name string, mb int) (*Claim, error) { panic("not built") }
+func (l *Ledger) Begin(id, name string, mb int) (*Claim, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.room(id, mb); err != nil {
+		return nil, err
+	}
+	before := l.held()
+	s := l.entry(Held{ID: id, Name: name})
+	c := &Claim{l: l, id: id, mb: mb}
+	s.claims[c] = struct{}{}
+	if l.held() > before && l.apply() != nil {
+		delete(s.claims, c)
+		l.drop(id)
+		return nil, errNotLowered
+	}
+	return c, nil
+}
 
 // Done ends the claim. Not ok: back to what was before Begin (a share held
 // before stays). Ok and smaller than before: only now the agent's limit goes up.
-func (c *Claim) Done(ok bool) { panic("not built") }
+func (c *Claim) Done(ok bool) {
+	l := c.l
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.shares[c.id]
+	if s == nil {
+		return
+	}
+	if _, open := s.claims[c]; !open {
+		return
+	}
+	before := l.held()
+	delete(s.claims, c)
+	if ok {
+		s.committed = c.mb
+		if s.info.State == "" {
+			s.info.State = "running"
+		}
+		if s.info.Started.IsZero() {
+			s.info.Started = time.Now()
+		}
+	}
+	l.drop(c.id)
+	if l.held() < before {
+		l.apply() // a failure leaves the limit low; Retry raises it
+	}
+}
 
 // Seen takes what an inspect says: holds and no share yet: taken through the
-// same test, *Refusal when it doesn't fit; not holds: freed.
-func (l *Ledger) Seen(h Held, holds bool) error { panic("not built") }
+// same test, *Refusal when it doesn't fit; not holds: freed. A share whose size
+// the inspect gives differently follows it, a larger one through the same test.
+// While a claim is open, nothing is taken from the inspect.
+func (l *Ledger) Seen(h Held, holds bool) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.shares[h.ID]
+	if s != nil && len(s.claims) > 0 {
+		return nil
+	}
+	before := l.held()
+	if !holds {
+		delete(l.shares, h.ID)
+		if l.held() < before {
+			l.apply()
+		}
+		return nil
+	}
+	if err := l.room(h.ID, h.MB); err != nil {
+		return err
+	}
+	s = l.entry(h)
+	had := s.committed
+	s.committed = h.MB
+	switch after := l.held(); {
+	case after < before:
+		l.apply()
+	case after > before && l.apply() != nil:
+		s.committed = had
+		l.drop(h.ID)
+		return errNotLowered
+	}
+	return nil
+}
 
 // Recount takes the containers that hold now: held ones stay, gone ones are
 // freed, new ones go through the same test, oldest first; what doesn't fit is
-// returned.
-func (l *Ledger) Recount(now []Held) (excess []Held) { panic("not built") }
+// returned, newest first. It always sets the agent's limit; when that fails,
+// nothing new or larger is taken.
+func (l *Ledger) Recount(now []Held) (excess []Held) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	there := map[string]bool{}
+	for _, h := range now {
+		there[h.ID] = true
+	}
+	for id, s := range l.shares {
+		if !there[id] && len(s.claims) == 0 {
+			delete(l.shares, id)
+		}
+	}
+	now = slices.Clone(now)
+	slices.SortStableFunc(now, func(a, b Held) int { return a.Started.Compare(b.Started) })
+	type taken struct {
+		h   Held
+		had int
+	}
+	var grown []taken
+	for _, h := range now {
+		if s := l.shares[h.ID]; s != nil && len(s.claims) > 0 {
+			continue
+		}
+		if l.room(h.ID, h.MB) != nil {
+			excess = append(excess, h)
+			continue
+		}
+		s := l.entry(h)
+		if h.MB > s.committed {
+			grown = append(grown, taken{h, s.committed})
+		}
+		s.committed = h.MB
+	}
+	if l.apply() != nil {
+		for _, t := range grown {
+			l.shares[t.h.ID].committed = t.had
+			l.drop(t.h.ID)
+			excess = append(excess, t.h)
+		}
+	}
+	slices.SortStableFunc(excess, func(a, b Held) int { return b.Started.Compare(a.Started) })
+	return excess
+}
 
-// SetBudget changes the budget, or refuses (*Refusal, code "held").
-func (l *Ledger) SetBudget(mb int) error { panic("not built") }
+// SetBudget changes the budget, or refuses (*Refusal, code "held"; code
+// "limit-failed": the old budget stays).
+func (l *Ledger) SetBudget(mb int) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	held := l.held()
+	if mb-held < agentMinMB {
+		return &Refusal{Code: "held", Text: fmt.Sprintf("optio: containers hold %d MB of the budget; with %d MB "+
+			"for the agent it can't be below %d MB.", held, agentMinMB, held+agentMinMB)}
+	}
+	old := l.budget
+	l.budget = mb
+	if l.apply() == nil {
+		return nil
+	}
+	l.budget = old
+	l.dirty = true
+	if mb > old {
+		l.apply() // half done, the limit would be above the old budget
+	}
+	return &Refusal{Code: "limit-failed", Text: "optio: the agent's memory limit could not be set."}
+}
 
-func (l *Ledger) Snapshot() Snapshot { panic("not built") }
+// Snapshot is the books at one moment; Held is in the order of starting.
+func (l *Ledger) Snapshot() Snapshot {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := Snapshot{BudgetMB: l.budget, AgentMB: l.budget - l.held(), Held: []Held{}}
+	for _, s := range l.shares {
+		h := s.info
+		h.MB = s.mb()
+		if h.State == "" {
+			h.State = "starting"
+		}
+		out.Held = append(out.Held, h)
+	}
+	slices.SortFunc(out.Held, func(a, b Held) int {
+		return cmp.Or(a.Started.Compare(b.Started), cmp.Compare(a.ID, b.ID))
+	})
+	return out
+}
 
 // Retry repeats a SetAgentMB that failed.
-func (l *Ledger) Retry() { panic("not built") }
+func (l *Ledger) Retry() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.dirty {
+		l.apply()
+	}
+}
