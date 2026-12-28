@@ -35,7 +35,8 @@ func (r *Refusal) Error() string { return r.Text }
 
 // A share fits when, with A' = budget - held - mb: A' >= 256 and 0.9 * A' >= what
 // the agent uses now. Use that can't be told: refused. The same test holds in
-// Begin, Seen and Recount.
+// Begin, Seen and Recount, and in a SetBudget that lowers and is to keep the use,
+// with A' = the new budget - held.
 
 // Ledger is safe for simultaneous calls.
 //
@@ -135,6 +136,10 @@ func (l *Ledger) held() int {
 	return sum
 }
 
+// agentKeeps is the least limit the agent can have with use: A' >= agentMinMB
+// with 0.9 * A' >= use.
+func agentKeeps(use int) int { return max(agentMinMB, (use*10+8)/9) }
+
 // room is the test of every share: may this container hold mb in all? It does
 // not change anything. l.mu is held.
 func (l *Ledger) room(id string, mb int) error {
@@ -155,9 +160,7 @@ func (l *Ledger) room(id string, mb int) error {
 			"uses can't be told right now, so no container is started or made larger. Try again."}
 	}
 	others := l.held() - has
-	// The agent keeps A' >= agentMinMB with 0.9 * A' >= use.
-	keep := max(agentMinMB, (use*10+8)/9)
-	free := l.budget - others - keep
+	free := l.budget - others - agentKeeps(use)
 	if mb <= free {
 		return nil
 	}
@@ -392,14 +395,30 @@ func (l *Ledger) Recount(turn int, now []Held) (excess []Held) {
 }
 
 // SetBudget changes the budget, or refuses (*Refusal, code "held"; code
-// "limit-failed": the old budget stays).
-func (l *Ledger) SetBudget(mb int) error {
+// "limit-failed": the old budget stays). With keepUse a lowering is refused too,
+// when the agent would keep less than its use needs (code "no-room"), or the use
+// can't be told (code "use-unknown"): nothing changes then. The test and the
+// lowering are one act under the lock, so that a claim comes before or after,
+// never between.
+func (l *Ledger) SetBudget(mb int, keepUse bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	held := l.held()
 	if mb-held < agentMinMB {
 		return &Refusal{Code: "held", Text: fmt.Sprintf("optio: containers hold %d MB of the budget; with %d MB "+
 			"for the agent it can't be below %d MB.", held, agentMinMB, held+agentMinMB)}
+	}
+	if keepUse && mb < l.budget {
+		use, err := l.lim.UseMB()
+		if err != nil {
+			return &Refusal{Code: "use-unknown", Text: "optio: how much of this task's memory budget the agent " +
+				"uses can't be told right now, so the budget is not lowered. Try again."}
+		}
+		if keep := agentKeeps(use); mb-held < keep {
+			return &Refusal{Code: "no-room", Text: fmt.Sprintf("optio: with a budget of %d MB the agent would keep "+
+				"%d MB, too little for the %d MB that it and its programs use now: containers hold %d MB, so the "+
+				"budget can't be below %d MB at present.", mb, mb-held, use, held, held+keep)}
+		}
 	}
 	old := l.budget
 	l.budget = mb

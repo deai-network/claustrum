@@ -63,16 +63,16 @@ func TestSetBudgetThroughTheSocket(t *testing.T) {
 	g := newGate(newFakeDocker(t), l, 4096)
 	g.Ledger.Seen(g.Ledger.Turn(), Held{ID: "1", Name: "db", MB: 1024, State: "running"}, true)
 	dir := controlled(t, g)
-	if got := line(SetBudget(dir, 2048)); got != `{"ok":true,"agentMb":1024}` || l.agentMB() != 1024 {
+	if got := line(SetBudget(dir, 2048, false)); got != `{"ok":true,"agentMb":1024}` || l.agentMB() != 1024 {
 		t.Error(got, l.agentMB())
 	}
-	_, err := SetBudget(dir, 1279)
+	_, err := SetBudget(dir, 1279, false)
 	var f *Failure
 	if !errors.As(err, &f) || f.Code != "held" || f.Text == "" || line(f.Extra, nil) != `{"ok":true,"containersMb":1024}` {
 		t.Error(line(nil, err))
 	}
 	l.change(func(l *fakeLimiter) { l.setErr = errors.New("no") })
-	_, err = SetBudget(dir, 8192)
+	_, err = SetBudget(dir, 8192, false)
 	if !errors.As(err, &f) || f.Code != "limit-failed" {
 		t.Error(line(nil, err))
 	}
@@ -82,7 +82,7 @@ func TestNobodyToAskIsNotRunning(t *testing.T) {
 	dir := shortDir(t)
 	for _, err := range []error{
 		func() error { _, err := Status(dir, 0); return err }(),
-		func() error { _, err := SetBudget(dir, 1024); return err }(),
+		func() error { _, err := SetBudget(dir, 1024, false); return err }(),
 	} {
 		var f *Failure
 		if !errors.As(err, &f) || !slices.Equal([]string{f.Code}, []string{"not-running"}) {
@@ -98,7 +98,7 @@ func TestAFolderThatIsNotPrivateIsNotAsked(t *testing.T) {
 	os.Symlink(dir, link)
 	notRunning := func(d string) {
 		t.Helper()
-		for _, got := range []string{line(Status(d, 0)), line(SetBudget(d, 2048))} {
+		for _, got := range []string{line(Status(d, 0)), line(SetBudget(d, 2048, false))} {
 			if !strings.HasPrefix(got, `{"ok":false,"error":"not-running"`) {
 				t.Error(d, got)
 			}
@@ -127,5 +127,43 @@ func TestASilentConnectionHoldsUpNobody(t *testing.T) {
 	silent.SetReadDeadline(time.Now().Add(4 * time.Second))
 	if _, err := silent.Read(make([]byte, 1)); err != io.EOF {
 		t.Error("still open:", err)
+	}
+}
+
+func TestSetBudgetThatKeepsTheUseThroughTheSocket(t *testing.T) {
+	l := &fakeLimiter{}
+	g := newGate(newFakeDocker(t), l, 8192)
+	g.Ledger.Seen(g.Ledger.Turn(), Held{ID: "1", Name: "db", MB: 2048, State: "running"}, true)
+	l.change(func(l *fakeLimiter) { l.use = 5500 })
+	dir := controlled(t, g)
+	// the request, as it goes over the wire
+	c, err := net.Dial("unix", filepath.Join(dir, controlSocket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(5 * time.Second))
+	io.WriteString(c, `{"cmd":"set-budget","budgetMb":7680,"keepUse":true}`+"\n")
+	got, err := io.ReadAll(c)
+	if err != nil || !strings.HasPrefix(string(got), `{"ok":false,"error":"no-room","text":"optio: `) {
+		t.Error(string(got), err)
+	}
+	refusal := func(code string) {
+		t.Helper()
+		_, err := SetBudget(dir, 7680, true)
+		var f *Failure
+		if !errors.As(err, &f) || f.Code != code || f.Text == "" {
+			t.Error(line(nil, err))
+		}
+	}
+	refusal("no-room")
+	l.change(func(l *fakeLimiter) { l.useErr = errors.New("gone") })
+	refusal("use-unknown")
+	if l.agentMB() != 6144 {
+		t.Error(l.agentMB())
+	}
+	l.change(func(l *fakeLimiter) { l.useErr, l.use = nil, 3000 })
+	if got := line(SetBudget(dir, 7680, true)); got != `{"ok":true,"agentMb":5632}` || l.agentMB() != 5632 {
+		t.Error(got, l.agentMB())
 	}
 }

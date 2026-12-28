@@ -19,6 +19,9 @@ type modelLimiter struct {
 	r     *rand.Rand
 	flaky bool
 	limit int
+	// use is above 0, or unknown, during a set-budget only
+	use     int
+	unknown bool
 }
 
 func (m *modelLimiter) SetAgentMB(mb int) error {
@@ -32,7 +35,12 @@ func (m *modelLimiter) SetAgentMB(mb int) error {
 	return nil
 }
 
-func (m *modelLimiter) UseMB() (int, error) { return 0, nil }
+func (m *modelLimiter) UseMB() (int, error) {
+	if m.unknown {
+		return 0, errors.New("unknown")
+	}
+	return m.use, nil
+}
 
 type modelContainer struct {
 	running bool
@@ -72,14 +80,17 @@ func TestAgainstAModelOfDocker(t *testing.T) {
 		var looks []*look
 		var trace []string
 		say := func(f string, a ...any) { trace = append(trace, fmt.Sprintf(f, a...)) }
-		within := func() {
-			t.Helper()
-			sum := 0
+		running := func() (sum int) {
 			for _, c := range docker {
 				if c.running {
 					sum += c.mb
 				}
 			}
+			return sum
+		}
+		within := func() {
+			t.Helper()
+			sum := running()
 			if lim.limit+sum > modelBudget {
 				t.Fatalf("seed %d: limit %d + containers %d: %q", seed, lim.limit, sum, trace)
 			}
@@ -138,7 +149,7 @@ func TestAgainstAModelOfDocker(t *testing.T) {
 		}
 		for range 60 {
 			id := ids[r.IntN(len(ids))]
-			switch r.IntN(9) {
+			switch r.IntN(10) {
 			case 0, 1:
 				q := &request{id: id, update: r.IntN(2) == 0, mb: docker[id].mb}
 				if q.update {
@@ -181,6 +192,25 @@ func TestAgainstAModelOfDocker(t *testing.T) {
 			case 8:
 				l.Retry()
 				say("retry")
+			case 9:
+				// Never above modelBudget: a raising that fails halfway may
+				// leave the limit above the old budget until Retry.
+				mb := 2048 + 256*r.IntN(9)
+				was := l.Snapshot().BudgetMB
+				lim.use, lim.unknown = 1+r.IntN(2500), r.IntN(8) == 0
+				use, unknown := lim.use, lim.unknown
+				err := l.SetBudget(mb, true)
+				lim.use, lim.unknown = 0, false
+				say("set-budget %d, use %d %v: %v", mb, use, unknown, err)
+				now, sum := l.Snapshot().BudgetMB, running()
+				switch {
+				case err != nil && now != was:
+					t.Fatalf("seed %d: refused, yet budget %d: %q", seed, now, trace)
+				case err == nil && (now != mb || lim.limit+sum > mb):
+					t.Fatalf("seed %d: budget %d, limit %d + containers %d: %q", seed, now, lim.limit, sum, trace)
+				case err == nil && mb < was && (unknown || 9*lim.limit < 10*use):
+					t.Fatalf("seed %d: lowered to %d with %d in use (%v): %q", seed, lim.limit, use, unknown, trace)
+				}
 			}
 			within()
 		}
@@ -210,7 +240,7 @@ func TestAgainstAModelOfDocker(t *testing.T) {
 				sum += c.mb
 			}
 		}
-		if fmt.Sprint(books) != fmt.Sprint(has) || lim.limit != modelBudget-sum {
+		if fmt.Sprint(books) != fmt.Sprint(has) || lim.limit != l.Snapshot().BudgetMB-sum {
 			t.Fatalf("seed %d: books %v, Docker %v, limit %d: %q", seed, books, has, lim.limit, trace)
 		}
 	}

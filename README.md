@@ -264,6 +264,15 @@ more than one budget:
 - everything it makes carries a label, and `docker-gate end` finds and removes it by
   a record on disk, also after a crash.
 
+`docker-gate set-budget --dir D --budget-mb N` changes the budget of the running
+gate. It is refused when containers hold so much that less than 256 MB would
+stay for the task's own programs. With `--keep-use`, a lowering is also refused
+when those programs would keep less than they need for what they use now (their
+use, without file cache, at most 90% of their limit: `no-room`), or when their
+use can't be read (`use-unknown`); nothing changes then. The check and the
+lowering are one step, so a container that starts at the same moment comes before
+or after it.
+
 It sets the task's own limit through a command that the caller gives it, so it
 needs no rights of its own. Everything else passes unchanged. A program that can
 reach Docker's real socket, or a container that is handed a folder with it, is not

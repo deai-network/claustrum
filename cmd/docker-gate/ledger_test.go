@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"runtime"
 	"slices"
 	"sync"
 	"testing"
@@ -322,9 +323,9 @@ func TestRecountWithAFailedCommandTakesNothingNew(t *testing.T) {
 func TestSetBudgetBelowWhatIsHeldIsRefused(t *testing.T) {
 	l, lim := newTestLedger(4096, 0)
 	take(t, l, "a", 1024)
-	refused(t, l.SetBudget(1279), "held")
+	refused(t, l.SetBudget(1279, false), "held")
 	check(t, l, lim, 1024, 3072)
-	if err := l.SetBudget(1280); err != nil {
+	if err := l.SetBudget(1280, false); err != nil {
 		t.Fatal(err)
 	}
 	check(t, l, lim, 1024, 256)
@@ -333,7 +334,7 @@ func TestSetBudgetBelowWhatIsHeldIsRefused(t *testing.T) {
 func TestAFailedSetBudgetKeepsTheOldOne(t *testing.T) {
 	l, lim := newTestLedger(4096, 0)
 	lim.setErr = errors.New("no")
-	refused(t, l.SetBudget(8192), "limit-failed")
+	refused(t, l.SetBudget(8192, false), "limit-failed")
 	if l.Snapshot().BudgetMB != 4096 {
 		t.Fatal("budget changed")
 	}
@@ -543,4 +544,144 @@ func (f *flakyLimiter) running(id string, mb int) {
 	f.sum += mb - f.conts[id]
 	f.conts[id] = mb
 	f.worst = max(f.worst, f.limit+f.sum)
+}
+
+// keptUse is a budget of 8192 with 2048 held, so 6144 are the agent's.
+func keptUse(t *testing.T, use int) (*Ledger, *fakeLimiter) {
+	t.Helper()
+	l, lim := newTestLedger(8192, 0)
+	take(t, l, "a", 2048)
+	lim.change(func(f *fakeLimiter) { f.use = use })
+	return l, lim
+}
+
+// unchanged: the budget, the limit and the calls of the limit command are those
+// of keptUse.
+func unchanged(t *testing.T, l *Ledger, lim *fakeLimiter) {
+	t.Helper()
+	check(t, l, lim, 2048, 6144)
+	if b := l.Snapshot().BudgetMB; b != 8192 || !slices.Equal(lim.calls(), []int{6144}) {
+		t.Fatalf("budget %d, calls %v", b, lim.calls())
+	}
+}
+
+func TestALoweringThatKeepsTheUse(t *testing.T) {
+	l, lim := keptUse(t, 3000)
+	if err := l.SetBudget(7680, true); err != nil {
+		t.Fatal(err)
+	}
+	check(t, l, lim, 2048, 5632)
+}
+
+func TestALoweringBelowTheUseIsRefused(t *testing.T) {
+	l, lim := keptUse(t, 5500)
+	want := "optio: with a budget of 7680 MB the agent would keep 5632 MB, too little for the 5500 MB that it " +
+		"and its programs use now: containers hold 2048 MB, so the budget can't be below 8160 MB at present."
+	if got := refused(t, l.SetBudget(7680, true), "no-room").Text; got != want {
+		t.Fatalf("text:\n%s", got)
+	}
+	unchanged(t, l, lim)
+	refused(t, l.SetBudget(8159, true), "no-room")
+	if err := l.SetBudget(8160, true); err != nil { // 6112 * 0.9 = 5500.8
+		t.Fatal(err)
+	}
+}
+
+func TestALoweringWithAnUnknownUseIsRefused(t *testing.T) {
+	l, lim := keptUse(t, 0)
+	lim.change(func(f *fakeLimiter) { f.useErr = errors.New("gone") })
+	refused(t, l.SetBudget(7680, true), "use-unknown")
+	unchanged(t, l, lim)
+}
+
+func TestKeptUseStillRefusesWhatContainersHold(t *testing.T) {
+	l, lim := keptUse(t, 0)
+	refused(t, l.SetBudget(2303, true), "held")
+	unchanged(t, l, lim)
+}
+
+func TestALoweringWithoutTheFlagAsksNoUse(t *testing.T) {
+	l, lim := keptUse(t, 5500)
+	lim.change(func(f *fakeLimiter) { f.useErr = errors.New("gone") })
+	if err := l.SetBudget(7680, false); err != nil {
+		t.Fatal(err)
+	}
+	check(t, l, lim, 2048, 5632)
+}
+
+func TestARaisingThatKeepsTheUseAsksNone(t *testing.T) {
+	l, lim := keptUse(t, 9000)
+	lim.change(func(f *fakeLimiter) { f.useErr = errors.New("gone") })
+	for _, mb := range []int{8192, 9216} {
+		if err := l.SetBudget(mb, true); err != nil {
+			t.Fatal(err)
+		}
+		check(t, l, lim, 2048, mb-2048)
+	}
+}
+
+func TestAFailedLoweringThatKeepsTheUseKeepsTheOldBudget(t *testing.T) {
+	l, lim := keptUse(t, 3000)
+	lim.change(func(f *fakeLimiter) { f.setErr = errors.New("no") })
+	refused(t, l.SetBudget(7680, true), "limit-failed")
+	if b := l.Snapshot().BudgetMB; b != 8192 {
+		t.Fatalf("budget %d", b)
+	}
+	lim.change(func(f *fakeLimiter) { f.setErr = nil })
+	l.Retry()
+	check(t, l, lim, 2048, 6144)
+}
+
+// A container that starts in the same moment comes before the lowering or after
+// it: one of the two is refused, and no limit ever set is below what the use
+// needs.
+func TestAClaimAndALoweringThatKeepsTheUseAtOnce(t *testing.T) {
+	const use = 3000
+	first := map[bool]int{} // by whether the claim won
+	for round := range 200 {
+		l, lim := newTestLedger(8192, use)
+		lim.onSet = func(mb int) {
+			if 9*mb < 10*use {
+				t.Errorf("limit set to %d with %d in use", mb, use)
+			}
+			runtime.Gosched()
+		}
+		var claimErr, setErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		claim := func() {
+			defer wg.Done()
+			var c *Claim
+			if c, claimErr = l.Begin("a", "db", 2048); claimErr == nil {
+				c.Done(true)
+			}
+		}
+		lower := func() { defer wg.Done(); setErr = l.SetBudget(4608, true) }
+		if round%2 == 0 { // either may be served first
+			go claim()
+			go lower()
+		} else {
+			go lower()
+			go claim()
+		}
+		wg.Wait()
+		if (claimErr == nil) == (setErr == nil) {
+			t.Fatalf("claim %v, set-budget %v", claimErr, setErr)
+		}
+		s := l.Snapshot()
+		held := 0
+		for _, h := range s.Held {
+			held += h.MB
+		}
+		if held+lim.agentMB() != s.BudgetMB || 9*lim.agentMB() < 10*use {
+			t.Fatalf("budget %d, held %d, limit %d", s.BudgetMB, held, lim.agentMB())
+		}
+		if t.Failed() {
+			return
+		}
+		first[claimErr == nil]++
+	}
+	if first[true] == 0 || first[false] == 0 {
+		t.Fatalf("one order only: %v", first)
+	}
 }

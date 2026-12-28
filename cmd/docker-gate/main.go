@@ -32,7 +32,7 @@ var commands = struct {
 	start     func(StartOptions) (any, error)
 	serve     func(StartOptions) error
 	status    func(dir string, since int) (any, error)
-	setBudget func(dir string, mb int) (any, error)
+	setBudget func(dir string, mb int, keepUse bool) (any, error)
 	end       func(record string, grace, limit time.Duration) (any, error)
 }{Start, Serve, Status, SetBudget, End}
 
@@ -217,13 +217,14 @@ func command(argv []string) (any, error) {
 	case "set-budget":
 		dir := fs.String("dir", "", "")
 		mb := fs.Int("budget-mb", 0, "")
+		keepUse := fs.Bool("keep-use", false, "")
 		if err := parse("dir", "budget-mb"); err != nil {
 			return nil, err
 		}
 		if *mb <= 0 {
 			return nil, usageError("set-budget: --budget-mb must be above 0")
 		}
-		return commands.setBudget(*dir, *mb)
+		return commands.setBudget(*dir, *mb, *keepUse)
 	case "end":
 		record := fs.String("record", "", "")
 		grace := fs.Int("grace-s", 0, "")

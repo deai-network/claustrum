@@ -19,7 +19,10 @@ func spy(t *testing.T, answer any, err error) *[]any {
 	commands.start = func(o StartOptions) (any, error) { *calls = append(*calls, "start", o); return answer, err }
 	commands.serve = func(o StartOptions) error { *calls = append(*calls, "serve", o); return err }
 	commands.status = func(d string, n int) (any, error) { *calls = append(*calls, "status", d, n); return answer, err }
-	commands.setBudget = func(d string, mb int) (any, error) { *calls = append(*calls, "set-budget", d, mb); return answer, err }
+	commands.setBudget = func(d string, mb int, keepUse bool) (any, error) {
+		*calls = append(*calls, "set-budget", d, mb, keepUse)
+		return answer, err
+	}
 	commands.end = func(r string, g, l time.Duration) (any, error) {
 		*calls = append(*calls, "end", r, g, l)
 		return answer, err
@@ -50,6 +53,7 @@ func TestUsageErrorsExit2(t *testing.T) {
 		{"status", "--dir", "D", "extra"}, {"status", "--dir", "D", "--since", "-1"},
 		{"status", "--dir", "D", "--unknown"}, {"set-budget", "--dir", "D"},
 		{"set-budget", "--dir", "D", "--budget-mb", "0"}, {"set-budget", "--dir", "D", "--budget-mb", "x"},
+		{"set-budget", "--dir", "D", "--budget-mb", "512", "--unknown"},
 		{"end", "--record", "R", "--grace-s", "1"}, {"end", "--record", "R", "--limit-s", "1"},
 		{"end", "--record", "R", "--grace-s", "-1", "--limit-s", "1"},
 		{"end", "--record", "R", "--grace-s", "0", "--limit-s", "0"},
@@ -88,7 +92,8 @@ func TestEachCommandsFlagsParse(t *testing.T) {
 		{append(append([]string{"start"}, startWords...), "--idle-every", "3s"), []any{"start", quick}},
 		{[]string{"status", "--dir", "D"}, []any{"status", "D", 0}},
 		{[]string{"status", "--dir", "D", "--since", "7"}, []any{"status", "D", 7}},
-		{[]string{"set-budget", "--dir", "D", "--budget-mb", "512"}, []any{"set-budget", "D", 512}},
+		{[]string{"set-budget", "--dir", "D", "--budget-mb", "512"}, []any{"set-budget", "D", 512, false}},
+		{[]string{"set-budget", "--dir", "D", "--budget-mb", "512", "--keep-use"}, []any{"set-budget", "D", 512, true}},
 		{[]string{"end", "--record", "R", "--grace-s", "0", "--limit-s", "2"}, []any{"end", "R", time.Duration(0), 2 * time.Second}},
 	} {
 		calls := spy(t, nil, nil)

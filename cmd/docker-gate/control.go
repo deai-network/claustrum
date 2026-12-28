@@ -8,6 +8,9 @@
 //	{"cmd":"status","since":3}          -> StatusAnswer
 //	{"cmd":"set-budget","budgetMb":4096} -> SetBudgetAnswer; errors held (with
 //	                                        "containersMb"), limit-failed
+//	{"cmd":"set-budget","budgetMb":4096,"keepUse":true}
+//	                                     -> the same, and errors no-room,
+//	                                        use-unknown: see Ledger.SetBudget
 //	{"cmd":"stop"}                       -> {"ok":true}, then serve ends; the
 //	                                        containers are not touched. The
 //	                                        connection closes when serve's
@@ -33,6 +36,7 @@ type controlRequest struct {
 	Cmd      string `json:"cmd"`
 	Since    int    `json:"since,omitempty"`
 	BudgetMB int    `json:"budgetMb,omitempty"`
+	KeepUse  bool   `json:"keepUse,omitempty"`
 }
 
 const (
@@ -81,7 +85,7 @@ func (g *Gate) answer(q controlRequest) (any, error) {
 		}
 		return a, nil
 	case "set-budget":
-		if err := g.Ledger.SetBudget(q.BudgetMB); err != nil {
+		if err := g.Ledger.SetBudget(q.BudgetMB, q.KeepUse); err != nil {
 			var r *Refusal
 			if !errors.As(err, &r) {
 				return nil, &Failure{Code: "limit-failed", Text: err.Error()}
@@ -164,9 +168,9 @@ func Status(dir string, since int) (any, error) {
 }
 
 // SetBudget answers a SetBudgetAnswer.
-func SetBudget(dir string, mb int) (any, error) {
+func SetBudget(dir string, mb int, keepUse bool) (any, error) {
 	var a SetBudgetAnswer
-	if err := askInto(dir, controlRequest{Cmd: "set-budget", BudgetMB: mb}, &a); err != nil {
+	if err := askInto(dir, controlRequest{Cmd: "set-budget", BudgetMB: mb, KeepUse: keepUse}, &a); err != nil {
 		return nil, err
 	}
 	return a, nil
