@@ -3,12 +3,197 @@
 // Events by label, each one a Look; at every (re)connection first Of + Recount,
 // Stop of the excess with a notice, then the stream; reconnects after 1 s; every
 // 5 s Ledger.Retry. An "oom" event gives one notice per container and 10 s.
+//
+// Only one look at a time (g.looking: Turn, the inspect or the list, and Seen or
+// Recount), so that an older "running" can't follow a newer "exited". What
+// doesn't fit is stopped after the lock is released.
+//
+// connect asks for the stream before it counts, so that nothing that happens
+// between the two is lost; the events are read after the count.
 
 package main
 
-import "context"
+import (
+	"context"
+	"errors"
+	"log"
+	"sync"
+	"time"
+)
+
+var (
+	reconnectAfter = time.Second
+	retryEvery     = 5 * time.Second
+	oomEvery       = 10 * time.Second
+)
+
+// dockerWait is how long one question to Docker, or one stop, may take.
+var dockerWait = 10 * time.Second
+
+// unstopped are the containers that did not fit and could not be stopped, by
+// *Gate and id; they are looked at again with every retry.
+var unstopped sync.Map
+
+type unstoppedKey struct {
+	g  *Gate
+	id string
+}
+
+// holds says whether a container with this status holds its share.
+func holds(status string) bool {
+	return status == "running" || status == "restarting" || status == "paused"
+}
+
+func held(c Container) Held {
+	return Held{ID: c.ID, Name: c.Name, MB: c.MemoryMB, Started: c.StartedAt, State: c.Status}
+}
 
 // Look inspects the container, tells the ledger (Seen) and stops what doesn't
 // fit. It goes by the status, never by an event's name. The proxy calls it once
 // more after a claim is done, since events were passed over meanwhile.
-func (g *Gate) Look(ctx context.Context, id string) { panic("not built") }
+func (g *Gate) Look(ctx context.Context, id string) {
+	// the caller's request may be over before the look is
+	ctx = context.WithoutCancel(ctx)
+	h, err := g.see(ctx, id)
+	var refused *Refusal
+	switch {
+	case errors.As(err, &refused):
+		g.stopExcess(ctx, h)
+	case err != nil:
+		// what is held stays held
+		log.Printf("looking at a container: %v", err)
+	default:
+		unstopped.Delete(unstoppedKey{g, id})
+	}
+}
+
+func (g *Gate) see(ctx context.Context, id string) (Held, error) {
+	g.looking.Lock()
+	defer g.looking.Unlock()
+	// a Docker that hangs must not hold the lock for ever
+	ctx, cancel := context.WithTimeout(ctx, dockerWait)
+	defer cancel()
+	turn := g.Ledger.Turn()
+	c, err := g.Docker.Inspect(ctx, id)
+	if err != nil {
+		return Held{}, err
+	}
+	if c == nil {
+		return Held{}, g.Ledger.Seen(turn, Held{ID: id}, false)
+	}
+	h := held(*c)
+	return h, g.Ledger.Seen(turn, h, holds(c.Status))
+}
+
+// stopExcess stops a container that has no share, at once: as long as it runs,
+// the budget is not kept.
+func (g *Gate) stopExcess(ctx context.Context, h Held) {
+	ctx, cancel := context.WithTimeout(ctx, dockerWait)
+	defer cancel()
+	if err := g.Docker.Stop(ctx, h.ID, 0); err != nil {
+		log.Printf("stopping %s, which does not fit: %v", h.Name, err)
+		unstopped.Store(unstoppedKey{g, h.ID}, true)
+		return
+	}
+	unstopped.Delete(unstoppedKey{g, h.ID})
+	g.Notes.Add("container-stopped", h.Name, h.MB)
+}
+
+// connect opens the event stream and counts what runs. ready, if given, is asked
+// between the count and the stopping of what doesn't fit; its error ends here,
+// with nothing stopped.
+func (g *Gate) connect(ctx context.Context, ready func() error) (<-chan Event, error) {
+	stream, cancel := context.WithCancel(ctx)
+	events, err := g.Docker.Events(stream, g.Label)
+	var excess []Held
+	if err == nil {
+		excess, err = g.count(ctx)
+	}
+	if err == nil && ready != nil {
+		err = ready()
+	}
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	context.AfterFunc(ctx, cancel)
+	for _, h := range excess { // newest first
+		g.stopExcess(ctx, h)
+	}
+	return events, nil
+}
+
+// count tells the ledger what runs now; it answers what doesn't fit.
+func (g *Gate) count(ctx context.Context) ([]Held, error) {
+	g.looking.Lock()
+	defer g.looking.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, dockerWait)
+	defer cancel()
+	turn := g.Ledger.Turn()
+	all, err := g.Docker.Of(ctx, g.Label)
+	if err != nil {
+		return nil, err
+	}
+	var now []Held
+	for _, c := range all {
+		if holds(c.Status) {
+			now = append(now, held(c))
+		}
+	}
+	return g.Ledger.Recount(turn, now), nil
+}
+
+// watch follows the stream that connect opened, and connects anew whenever it
+// ends, until ctx does.
+func (g *Gate) watch(ctx context.Context, events <-chan Event) {
+	retry := time.NewTicker(retryEvery)
+	defer retry.Stop()
+	told := map[string]time.Time{} // the last oom notice, by container id
+	for {
+		var again <-chan time.Time
+		if events == nil {
+			again = time.After(reconnectAfter)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-again:
+			var err error
+			if events, err = g.connect(ctx, nil); err != nil {
+				events = nil
+			}
+		case <-retry.C:
+			g.Ledger.Retry()
+			unstopped.Range(func(k, _ any) bool {
+				if key := k.(unstoppedKey); key.g == g {
+					g.Look(ctx, key.id)
+				}
+				return true
+			})
+		case e, open := <-events:
+			if !open {
+				events = nil
+				continue
+			}
+			switch e.Action {
+			case "oom":
+				if last, ok := told[e.ID]; !ok || time.Since(last) >= oomEvery {
+					told[e.ID] = time.Now()
+					g.noteOOM(ctx, e)
+				}
+			case "start", "die", "stop", "kill", "update", "pause", "unpause", "destroy":
+				g.Look(ctx, e.ID)
+			}
+		}
+	}
+}
+
+func (g *Gate) noteOOM(ctx context.Context, e Event) {
+	ctx, cancel := context.WithTimeout(ctx, dockerWait)
+	defer cancel()
+	name, mb := e.Name, 0
+	if c, err := g.Docker.Inspect(ctx, e.ID); err == nil && c != nil {
+		name, mb = c.Name, c.MemoryMB
+	}
+	g.Notes.Add("container-oom", name, mb)
+}
