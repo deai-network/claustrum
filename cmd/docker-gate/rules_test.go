@@ -571,3 +571,36 @@ func TestAStartGoesOnWhenTheClientGoes(t *testing.T) {
 		t.Errorf("%s %d", h.f.get(id).Status, h.share(id))
 	}
 }
+
+// Docker cleans a source before it mounts it.
+func TestTheRealSocketUnderAnotherSpellingBecomesTheGatesOwn(t *testing.T) {
+	h := newTestGate(t)
+	dir, base := filepath.Split(h.f.socket)
+	spellings := []string{h.f.socket + "/", h.f.socket + "/.", dir + "x/../" + base}
+	q := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	// these are not the socket, and stay as they are written
+	others := []string{"/etc/", "/etc/.", "/etc/x/..", dir + "none/../other/"}
+	var binds, mounts, want []string
+	for _, s := range append(spellings, others...) {
+		binds = append(binds, q(s+":/t"))
+		mounts = append(mounts, `{"Type":"bind","Source":`+q(s)+`,"Target":"/t"}`)
+		if slices.Contains(others, s) {
+			want = append(want, s)
+		} else {
+			want = append(want, h.socket)
+		}
+	}
+	body := `{"HostConfig":{"Binds":[` + strings.Join(binds, ",") + `],"Mounts":[` + strings.Join(mounts, ",") + `]}}`
+	if a := h.do("POST", "/containers/create?name=x", body); a.status != 201 {
+		t.Fatalf("%d %s", a.status, a.body)
+	}
+	c := h.f.get("x")
+	for i, source := range want {
+		if c.Binds[i] != source+":/t" {
+			t.Errorf("bind %s", c.Binds[i])
+		}
+		if c.Mounts[i]["Source"] != source {
+			t.Errorf("mount %v", c.Mounts[i]["Source"])
+		}
+	}
+}

@@ -265,7 +265,8 @@ func (g *Gate) ownSocket(host object) error {
 		if realErr != nil || !filepath.IsAbs(source) {
 			return false
 		}
-		s, err := os.Stat(source)
+		// as Docker cleans it before it mounts: "s/", "s/." and "x/../s" are s
+		s, err := os.Stat(filepath.Clean(source))
 		return err == nil && os.SameFile(s, real)
 	}
 	if v := host.take("Binds"); v != nil {
