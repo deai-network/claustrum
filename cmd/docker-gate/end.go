@@ -328,7 +328,12 @@ func removeDir(dir string) {
 	if privateDir(dir) != nil {
 		return
 	}
-	for _, name := range []string{agentSocket, controlSocket, pidFile, logFile} {
+	// through a link nothing is removed
+	if a := filepath.Join(dir, agentDir); privateDir(a) == nil {
+		os.Remove(filepath.Join(dir, agentSocket))
+		os.Remove(a)
+	}
+	for _, name := range []string{controlSocket, pidFile, logFile} {
 		os.Remove(filepath.Join(dir, name))
 	}
 	os.Remove(dir)

@@ -44,7 +44,11 @@ type StartOptions struct {
 
 // What lies in D.
 const (
-	agentSocket   = "d"   // the agent's Docker socket
+	// the agent's Docker socket, alone in a folder of its own: the agent's sandbox
+	// opens that folder, and its rule holds for this very folder, so a gate
+	// started anew binds only the socket anew
+	agentDir      = "a"
+	agentSocket   = agentDir + "/d"
 	controlSocket = "c"   // see control.go
 	pidFile       = "pid" // serve's pid
 	logFile       = "log" // starts, ends and errors only
@@ -96,6 +100,9 @@ func Start(o StartOptions) (any, error) {
 		}
 	}
 	if err := makeDir(o.Dir); err != nil {
+		return nil, err
+	}
+	if err := makeDir(filepath.Join(o.Dir, agentDir)); err != nil {
 		return nil, err
 	}
 
@@ -270,11 +277,13 @@ func serveFailure(out *os.File, from int64) error {
 
 // Serve counts what runs, which sets the agent's limit (the whole budget when
 // nothing runs, less what runs with --keep), stops what doesn't fit, and only
-// then listens on D/d and D/c, until it is told to end. It fails with
+// then listens on D/a/d and D/c, until it is told to end. It fails with
 // "no-docker" or "limit-failed". When it returns nil, main prints {"ok":true}.
 func Serve(o StartOptions) error {
-	if err := checkDir(o.Dir); err != nil {
-		return err
+	for _, dir := range []string{o.Dir, filepath.Join(o.Dir, agentDir)} {
+		if err := checkDir(dir); err != nil {
+			return err
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()

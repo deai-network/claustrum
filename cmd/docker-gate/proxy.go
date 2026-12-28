@@ -27,7 +27,7 @@ type Gate struct {
 	Docker   Docker
 	Label    string // the value of the label optio.task
 	Upstream string // Docker's real socket
-	Own      string // the gate's own socket, D/d
+	Own      string // the gate's own socket, D/a/d
 	Builds   string // "refuse" or "count-not"
 	Notes    *Notes
 
