@@ -387,3 +387,21 @@ func TestNothingIsStoppedWhenTheLimitCannotBeSet(t *testing.T) {
 		t.Error("stopped:", e.f.get("db").Status, e.f.get("big").Status)
 	}
 }
+
+// A command line that names the folder is not enough: it has to be a docker-gate.
+func TestAnotherProgramNamingTheFolderIsNeverKilled(t *testing.T) {
+	e := newEnv(t)
+	shell := exec.Command("sh", "-c", "sleep 60; true", "serve", "--dir", e.o.Dir)
+	shell.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := shell.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Kill(-shell.Process.Pid, syscall.SIGKILL); shell.Wait() })
+	os.Mkdir(e.o.Dir, 0o700)
+	os.WriteFile(filepath.Join(e.o.Dir, pidFile), []byte(strconv.Itoa(shell.Process.Pid)), 0o600)
+	e.mustStart()
+	var s syscall.WaitStatus
+	if n, _ := syscall.Wait4(shell.Process.Pid, &s, syscall.WNOHANG, nil); n != 0 {
+		t.Fatal("it was killed")
+	}
+}
