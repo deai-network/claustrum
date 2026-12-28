@@ -22,7 +22,8 @@ import (
 )
 
 // End ends "serve" first, stops (grace, all at once) and removes the task's
-// containers, removes its networks, then D and R; volumes and images stay. It
+// containers, removes its networks and the volume of its builder, then D, B and
+// R; all other volumes and the images stay. It
 // works without a running "serve" or D. It answers an EndAnswer after limit at
 // the latest, with what is left; R stays then. When Docker can't even say what
 // there is, the error is "no-docker" and R stays.
@@ -74,10 +75,16 @@ func End(record string, grace, limit time.Duration) (any, error) {
 		return nil, &Failure{Code: "no-docker", Text: "Docker does not say which containers there are: " + sweep.failure()}
 	}
 	ended = append(ended, old.ended...)
-	if !clean && len(remaining) == 0 {
+	if v := sweep.stuckVolume(); v != "" {
+		remaining = append(remaining, v)
+	} else if !clean && len(remaining) == 0 {
 		remaining = []string{"networks of optio.task=" + r.Label}
 	}
 	remaining = append(remaining, old.left...)
+	if err := removeBuildxDir(r.Dir); err != nil {
+		remaining = append(remaining, buildxDir(r.Dir))
+		clean = false
+	}
 	if clean && len(old.left) == 0 {
 		removeDir(r.Dir)
 		if err := os.Remove(record); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -162,7 +169,9 @@ func clearEarlier(ctx context.Context, record string, grace time.Duration, dropG
 				os.Remove(path)
 				return
 			}
-			if len(left) == 0 {
+			if v := s.stuckVolume(); v != "" {
+				left = append(left, v)
+			} else if len(left) == 0 {
 				left = []string{"containers of optio.task=" + r.Label + " at " + r.Upstream}
 			}
 			out.left = append(out.left, left...)
@@ -183,7 +192,8 @@ type sweep struct {
 	found  map[string]string // id -> name, everything ever listed
 	there  map[string]bool   // id -> still there at the last list
 	listed bool
-	clean  bool // nothing is left, networks included
+	clean  bool   // nothing is left, networks and the builder's volume included
+	volume string // the builder's volume, while it can't be removed
 	err    error
 }
 
@@ -201,6 +211,12 @@ func (s *sweep) result() (ended, left []string, listed, clean bool) {
 	slices.Sort(ended)
 	slices.Sort(left)
 	return ended, left, s.listed, s.clean
+}
+
+func (s *sweep) stuckVolume() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.volume
 }
 
 func (s *sweep) failure() string {
@@ -250,7 +266,16 @@ func (s *sweep) run(ctx context.Context, d Docker, label string, grace time.Dura
 			wg.Wait()
 			grace = 0
 			netErr := d.RemoveNetworks(ctx, label)
-			if all, err = s.list(ctx, d, label); err == nil && len(all) == 0 && netErr == nil {
+			// after the container, which holds it
+			volume := builderVolume(label)
+			volErr := d.RemoveVolume(ctx, volume)
+			if volErr == nil {
+				volume = ""
+			}
+			s.mu.Lock()
+			s.volume = volume
+			s.mu.Unlock()
+			if all, err = s.list(ctx, d, label); err == nil && len(all) == 0 && netErr == nil && volErr == nil {
 				s.mu.Lock()
 				s.clean = true
 				s.mu.Unlock()

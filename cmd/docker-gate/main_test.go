@@ -74,6 +74,8 @@ func TestEachCommandsFlagsParse(t *testing.T) {
 		Builds: "count-not", LimitCmd: "lim \"$1\"", UsageCmd: "use"}
 	kept := o
 	kept.Keep = true
+	quick := o
+	quick.IdleEvery = 3 * time.Second
 	for _, c := range []struct {
 		argv []string
 		want []any
@@ -82,6 +84,8 @@ func TestEachCommandsFlagsParse(t *testing.T) {
 		{append(append([]string{"start"}, startWords...), "--keep"), []any{"start", kept}},
 		{serveArgs(o), []any{"serve", o}},
 		{serveArgs(kept), []any{"serve", kept}},
+		{serveArgs(quick), []any{"serve", quick}},
+		{append(append([]string{"start"}, startWords...), "--idle-every", "3s"), []any{"start", quick}},
 		{[]string{"status", "--dir", "D"}, []any{"status", "D", 0}},
 		{[]string{"status", "--dir", "D", "--since", "7"}, []any{"status", "D", 7}},
 		{[]string{"set-budget", "--dir", "D", "--budget-mb", "512"}, []any{"set-budget", "D", 512}},

@@ -28,6 +28,7 @@ type Container struct {
 	MemoryMB, ReservationMB int
 	AutoRemove              bool
 	NeverStarted            bool
+	ExecIDs                 []string // the execs that run in it
 	StartedAt               time.Time
 }
 
@@ -39,6 +40,7 @@ type Docker interface {
 	Stop(ctx context.Context, id string, grace time.Duration) error
 	Remove(ctx context.Context, id string) error // force, volumes stay
 	RemoveNetworks(ctx context.Context, label string) error
+	RemoveVolume(ctx context.Context, name string) error // not there: no error
 	// Events gives the events of the task's containers from the time it returns;
 	// the channel is closed when Docker goes, or ctx ends. Action is Docker's
 	// without what follows a ":" ("exec_start", "health_status").
@@ -132,6 +134,7 @@ func megabytes(bytes int64) int {
 func (d docker) Inspect(ctx context.Context, idOrName string) (*Container, error) {
 	var in struct {
 		ID, Name string
+		ExecIDs  []string
 		Config   struct{ Labels map[string]string }
 		State    struct {
 			Status    string
@@ -155,7 +158,7 @@ func (d docker) Inspect(ctx context.Context, idOrName string) (*Container, error
 	return &Container{ID: in.ID, Name: strings.TrimPrefix(in.Name, "/"), Status: in.State.Status,
 		Labels: in.Config.Labels, MemoryMB: megabytes(in.HostConfig.Memory),
 		ReservationMB: megabytes(in.HostConfig.MemoryReservation), AutoRemove: in.HostConfig.AutoRemove,
-		NeverStarted: in.State.StartedAt.IsZero(), StartedAt: in.State.StartedAt}, nil
+		NeverStarted: in.State.StartedAt.IsZero(), ExecIDs: in.ExecIDs, StartedAt: in.State.StartedAt}, nil
 }
 
 func labelFilter(label string, more map[string][]string) url.Values {
@@ -198,6 +201,14 @@ func (d docker) Stop(ctx context.Context, id string, grace time.Duration) error 
 
 func (d docker) Remove(ctx context.Context, id string) error {
 	err := d.read(ctx, "DELETE", "/containers/"+id, url.Values{"force": {"1"}}, nil)
+	if is(err, http.StatusNotFound) {
+		return nil
+	}
+	return err
+}
+
+func (d docker) RemoveVolume(ctx context.Context, name string) error {
+	err := d.read(ctx, "DELETE", "/volumes/"+name, nil, nil)
 	if is(err, http.StatusNotFound) {
 		return nil
 	}

@@ -120,8 +120,9 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		case p == "/build" || p == "/session" || p == "/grpc":
 			if g.Builds != "count-not" {
-				refuse403(w, "optio: images can't be built in this task yet: a build runs inside Docker's own "+
-					"service, where its memory isn't limited. Use an image that exists already.")
+				refuse403(w, "optio: Docker's own builder can't be limited, so it can't be used in this task. "+
+					"`docker build` works with the task's builder: leave DOCKER_BUILDKIT and BUILDX_BUILDER as "+
+					"they are (it needs the buildx plugin).")
 				return
 			}
 			if g.buildNoted.CompareAndSwap(false, true) {

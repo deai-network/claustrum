@@ -53,8 +53,10 @@ func TestEndEndsTheGateFirstAndRemovesItsFolder(t *testing.T) {
 	if _, err := os.Lstat(e.o.Dir); !os.IsNotExist(err) {
 		t.Error("the folder stays", err)
 	}
-	if len(e.f.requestsTo("DELETE", "/volumes/*")) != 0 {
-		t.Error("volumes were touched")
+	for _, r := range e.f.requestsTo("DELETE", "/volumes/*") {
+		if r.Path != "/volumes/"+vVolume {
+			t.Error("a volume was touched:", r.Path)
+		}
 	}
 }
 

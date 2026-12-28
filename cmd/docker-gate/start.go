@@ -37,6 +37,9 @@ type StartOptions struct {
 	LimitCmd string
 	UsageCmd string
 	Keep     bool // end nothing of an earlier run; what runs is counted
+	// IdleEvery is how often the builder is looked at; 0: idleLookEvery. For
+	// tests only.
+	IdleEvery time.Duration
 }
 
 // What lies in D.
@@ -101,6 +104,9 @@ func Start(o StartOptions) (any, error) {
 	if earlierErr == nil && earlier.Dir != o.Dir {
 		endGate(ctx, earlier.Dir)
 		removeDir(earlier.Dir)
+		if !o.Keep {
+			removeBuildxDir(earlier.Dir)
+		}
 	}
 	endGate(ctx, o.Dir)
 
@@ -136,11 +142,21 @@ func Start(o StartOptions) (any, error) {
 			// serve counts them, and stops what does not fit
 			noteInLog(o.Dir, "could not remove: "+strings.Join(left, " "))
 		}
+		if v := s.stuckVolume(); v != "" {
+			noteInLog(o.Dir, "could not remove the volume "+v)
+		}
+	}
+	answer := StartAnswer{Socket: filepath.Join(o.Dir, agentSocket), Ended: ended}
+	// without B there is no builder, and the gate starts all the same
+	if err := makeBuildxDir(o.Dir, o.Keep); err != nil {
+		noteInLog(o.Dir, "no folder for the image builder: "+err.Error())
+	} else {
+		answer.Builder, answer.BuildxConfig = builderName(o.Label), buildxDir(o.Dir)
 	}
 	if err := spawn(program, o); err != nil {
 		return nil, err
 	}
-	return StartAnswer{Socket: filepath.Join(o.Dir, agentSocket), Ended: ended}, nil
+	return answer, nil
 }
 
 // makeDir makes D, or takes the one that is there if it is this user's.
@@ -269,6 +285,7 @@ func Serve(o StartOptions) error {
 	agent := filepath.Join(o.Dir, agentSocket)
 	g := &Gate{Ledger: NewLedger(o.BudgetMB, NewLimiter(o.LimitCmd, o.UsageCmd, notes)), Docker: NewDocker(o.Upstream),
 		Label: o.Label, Upstream: o.Upstream, Own: agent, Builds: o.Builds, Notes: notes}
+	g.Ledger.builder = builderContainer(o.Label)
 	pid := filepath.Join(o.Dir, pidFile)
 	os.Remove(pid)
 	if err := os.WriteFile(pid, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
@@ -317,6 +334,7 @@ func Serve(o StartOptions) error {
 	log.Printf("started, budget %d MB", o.BudgetMB)
 	watched := make(chan struct{})
 	go func() { defer close(watched); g.watch(ctx, events) }()
+	go g.stopIdleBuilder(ctx, o.IdleEvery)
 
 	select {
 	case <-ctx.Done():

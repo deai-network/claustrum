@@ -462,7 +462,7 @@ func TestBuildsAreRefused(t *testing.T) {
 	for _, v := range prefixes {
 		h := newTestGate(t)
 		for _, p := range []string{"/build?t=x", "/session", "/grpc"} {
-			h.refused(h.do("POST", v+p, ""), "can't be built")
+			h.refused(h.do("POST", v+p, ""), "can't be used")
 		}
 		if got := h.changes(); got != nil {
 			t.Errorf("passed on: %v", got)

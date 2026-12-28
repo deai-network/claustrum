@@ -89,6 +89,7 @@ type fakeContainer struct {
 	Image                           string
 	Binds                           []string
 	Mounts                          []map[string]any
+	ExecIDs                         []string // the execs that run in it
 
 	exits int
 }
@@ -755,7 +756,7 @@ func inspect(c *fakeContainer) map[string]any {
 	if !c.StartedAt.IsZero() {
 		started = c.StartedAt.UTC().Format(time.RFC3339Nano)
 	}
-	return map[string]any{"Id": c.ID, "Name": "/" + c.Name, "RestartCount": c.RestartCount, "HostConfig": h,
+	return map[string]any{"Id": c.ID, "Name": "/" + c.Name, "RestartCount": c.RestartCount, "HostConfig": h, "ExecIDs": c.ExecIDs,
 		"Config": map[string]any{"Labels": c.Labels, "Image": c.Image},
 		"State": map[string]any{"Status": c.Status, "Running": holding(c.Status), "Paused": c.Status == "paused",
 			"Restarting": c.Status == "restarting", "OOMKilled": c.OOMKilled, "ExitCode": c.ExitCode, "StartedAt": started}}

@@ -51,6 +51,9 @@ func (f *Failure) Error() string { return f.Text }
 type StartAnswer struct {
 	Socket string   `json:"socket"`
 	Ended  []string `json:"ended"`
+	// the task's image builder and buildx's folder for it; without one, neither
+	Builder      string `json:"builder,omitempty"`
+	BuildxConfig string `json:"buildxConfig,omitempty"`
 }
 
 type StatusAnswer struct {
@@ -116,6 +119,9 @@ func serveArgs(o StartOptions) []string {
 		"--limit-cmd", o.LimitCmd, "--usage-cmd", o.UsageCmd}
 	if o.Keep {
 		a = append(a, "--keep")
+	}
+	if o.IdleEvery > 0 {
+		a = append(a, "--idle-every", o.IdleEvery.String())
 	}
 	return a
 }
@@ -184,6 +190,7 @@ func command(argv []string) (any, error) {
 		fs.StringVar(&o.LimitCmd, "limit-cmd", "", "")
 		fs.StringVar(&o.UsageCmd, "usage-cmd", "", "")
 		fs.BoolVar(&o.Keep, "keep", false, "")
+		fs.DurationVar(&o.IdleEvery, "idle-every", 0, "") // for tests
 		if err := parse("record", "dir", "label", "upstream", "budget-mb", "builds", "limit-cmd", "usage-cmd"); err != nil {
 			return nil, err
 		}

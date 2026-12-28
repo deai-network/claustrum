@@ -49,7 +49,9 @@ type Ledger struct {
 	mu     sync.Mutex
 	budget int
 	lim    Limiter
-	shares map[string]*share
+	// builder is the name of the task's builder container, if it may have one
+	builder string
+	shares  map[string]*share
 	// dirty: a command failed, so the limit may not be budget - held. It is
 	// never above it for long: Retry sets it.
 	dirty bool
@@ -159,11 +161,23 @@ func (l *Ledger) room(id string, mb int) error {
 	if mb <= free {
 		return nil
 	}
+	builder := ""
+	for other, s := range l.shares {
+		if other != id && l.builder != "" && s.info.Name == l.builder {
+			builder = fmt.Sprintf("The image builder holds %d MB of it; `docker buildx stop` frees them. ", s.mb())
+		}
+	}
+	if has > 0 { // an update of one that runs
+		return &Refusal{Code: "no-room", Text: fmt.Sprintf("optio: this change doesn't fit: the container would need "+
+			"%d MB, but only %d MB of this task's memory budget (%d MB) are free for it: other containers hold %d MB, "+
+			"the agent and its programs use %d MB. %sName a smaller limit with --memory, or stop another container. "+
+			"The container keeps the limit it has.", mb, max(free, 0), l.budget, others, use, builder)}
+	}
 	return &Refusal{Code: "no-room", Text: fmt.Sprintf("optio: this container needs %d MB, but only %d MB of this "+
 		"task's memory budget (%d MB) are free: containers hold %d MB, the agent and its programs use %d MB. "+
-		"Name a smaller limit with --memory (in compose: mem_limit), or stop another container. If the "+
+		"%sName a smaller limit with --memory (in compose: mem_limit), or stop another container. If the "+
 		"container was created already, remove it before you use its name again.",
-		mb, max(free, 0), l.budget, others, use)}
+		mb, max(free, 0), l.budget, others, use, builder)}
 }
 
 // apply sets the agent's limit to what the books leave it. l.mu is held.
