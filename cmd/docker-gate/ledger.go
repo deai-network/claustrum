@@ -53,6 +53,9 @@ type Ledger struct {
 	// dirty: a command failed, so the limit may not be budget - held. It is
 	// never above it for long: Retry sets it.
 	dirty bool
+	// limit is the most the agent's limit can be now: what was last set, or
+	// the higher figure of a command that failed since.
+	limit int
 	// turn counts every claim begun and ended; touched says for each id the
 	// turn of its last one. An entry outlives its share: an old answer about
 	// the id may still arrive.
@@ -66,6 +69,9 @@ type share struct {
 	info      Held // ID, Name, Started, State
 	committed int  // 0: nothing but open claims
 	claims    map[*Claim]struct{}
+	// overlap: two claims have been open at once, and one is open still. Docker
+	// may have served them in either order, so no end of them lowers committed.
+	overlap bool
 }
 
 func (s *share) mb() int {
@@ -94,7 +100,7 @@ type Snapshot struct {
 // NewLedger does not touch the limit: that is at most the budget already, or
 // the first Recount sets it.
 func NewLedger(budgetMB int, lim Limiter) *Ledger {
-	return &Ledger{budget: budgetMB, lim: lim, shares: map[string]*share{}, touched: map[string]int{}}
+	return &Ledger{budget: budgetMB, lim: lim, limit: budgetMB, shares: map[string]*share{}, touched: map[string]int{}}
 }
 
 // DefaultMB is the limit of a container that names none: a quarter of the
@@ -162,8 +168,14 @@ func (l *Ledger) room(id string, mb int) error {
 
 // apply sets the agent's limit to what the books leave it. l.mu is held.
 func (l *Ledger) apply() error {
-	err := l.lim.SetAgentMB(l.budget - l.held())
+	mb := l.budget - l.held()
+	err := l.lim.SetAgentMB(mb)
 	l.dirty = err != nil
+	if err != nil {
+		l.limit = max(l.limit, mb)
+	} else {
+		l.limit = mb
+	}
 	return err
 }
 
@@ -231,6 +243,7 @@ func (l *Ledger) Begin(id, name string, mb int) (*Claim, error) {
 	before := l.held()
 	s := l.entry(Held{ID: id, Name: name})
 	c := &Claim{l: l, id: id, mb: mb}
+	s.overlap = s.overlap || len(s.claims) > 0
 	s.claims[c] = struct{}{}
 	if l.held() > before && l.apply() != nil {
 		delete(s.claims, c)
@@ -243,6 +256,8 @@ func (l *Ledger) Begin(id, name string, mb int) (*Claim, error) {
 
 // Done ends the claim. Not ok: back to what was before Begin (a share held
 // before stays). Ok and smaller than before: only now the agent's limit goes up.
+// Claims of one container that overlapped leave it the largest of what it held
+// and of those that ended ok; the look that follows brings that down.
 func (c *Claim) Done(ok bool) {
 	l := c.l
 	l.mu.Lock()
@@ -258,7 +273,11 @@ func (c *Claim) Done(ok bool) {
 	delete(s.claims, c)
 	l.touch(c.id)
 	if ok {
-		s.committed = c.mb
+		if s.overlap {
+			s.committed = max(s.committed, c.mb)
+		} else {
+			s.committed = c.mb
+		}
 		if s.info.State == "" {
 			s.info.State = "running"
 		}
@@ -266,6 +285,7 @@ func (c *Claim) Done(ok bool) {
 			s.info.Started = time.Now()
 		}
 	}
+	s.overlap = s.overlap && len(s.claims) > 0
 	l.drop(c.id)
 	if l.held() < before {
 		l.apply() // a failure leaves the limit low; Retry raises it
@@ -310,7 +330,8 @@ func (l *Ledger) Seen(turn int, h Held, holds bool) error {
 // Recount takes the containers that hold now: held ones stay, gone ones are
 // freed, new ones go through the same test, oldest first; what doesn't fit is
 // returned, newest first. An id that is passedOver is neither freed nor taken
-// nor returned: its share stays as it is. It always sets the agent's limit; when that fails,
+// nor returned: its share stays as it is. It always sets the agent's limit; when
+// that fails and the limit may be above what the books now leave it (a lowering),
 // nothing new or larger is taken.
 func (l *Ledger) Recount(turn int, now []Held) (excess []Held) {
 	l.mu.Lock()
@@ -345,7 +366,7 @@ func (l *Ledger) Recount(turn int, now []Held) (excess []Held) {
 		}
 		s.committed = h.MB
 	}
-	if l.apply() != nil {
+	if l.apply() != nil && l.limit > l.budget-l.held() {
 		for _, t := range grown {
 			l.shares[t.h.ID].committed = t.had
 			l.drop(t.h.ID)

@@ -418,6 +418,65 @@ func TestAnOldRunningAnswerAfterAFinishedStopIsHarmless(t *testing.T) {
 	check(t, l, lim, 0, 4096)
 }
 
+// Claims of one container that overlap: Docker may have served them in either
+// order, so the share is the largest any of them may have left, until a look.
+func TestOverlappingClaimsKeepTheLargest(t *testing.T) {
+	for name, c := range map[string]struct {
+		held, first, second int
+		secondEndsFirst     bool
+		firstOK, secondOK   bool
+		want                int
+	}{
+		"restart, update":           {512, 512, 2048, false, true, true, 2048},
+		"update ends, then restart": {512, 512, 2048, true, true, true, 2048},
+		"restart fails":             {512, 512, 2048, true, false, true, 2048},
+		"update fails":              {512, 512, 2048, false, true, false, 512},
+		"up, then down":             {1024, 2048, 512, false, true, true, 2048},
+		"down ends first":           {1024, 2048, 512, true, true, true, 2048},
+		"both down":                 {1024, 512, 256, false, true, true, 1024},
+		"both fail":                 {1024, 2048, 512, true, false, false, 1024},
+		"a new one, started twice":  {0, 512, 512, false, true, false, 512},
+	} {
+		t.Run(name, func(t *testing.T) {
+			l, lim := newTestLedger(4096, 0)
+			if c.held > 0 {
+				take(t, l, "a", c.held)
+			}
+			a := mustBegin(t, l, "a", c.first)
+			b := mustBegin(t, l, "a", c.second)
+			if c.secondEndsFirst {
+				b.Done(c.secondOK)
+				a.Done(c.firstOK)
+			} else {
+				a.Done(c.firstOK)
+				b.Done(c.secondOK)
+			}
+			check(t, l, lim, c.want, 4096-c.want)
+			// The look after the last Done brings it to what Docker has.
+			if err := l.Seen(l.Turn(), Held{ID: "a", MB: 256}, true); err != nil {
+				t.Fatal(err)
+			}
+			check(t, l, lim, 256, 3840)
+			// The overlap is over: a smaller claim counts again.
+			take(t, l, "a", 128)
+			check(t, l, lim, 128, 3968)
+		})
+	}
+}
+
+func TestRecountWithAFailedRaiseKeepsWhatFits(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	take(t, l, "gone", 1000)
+	lim.change(func(f *fakeLimiter) { f.setErr = errors.New("no") })
+	if ex := l.Recount(l.Turn(), []Held{{ID: "b", MB: 500}}); len(ex) != 0 {
+		t.Fatalf("excess %v", ex)
+	}
+	check(t, l, lim, 500, 3096)
+	lim.change(func(f *fakeLimiter) { f.setErr = nil })
+	l.Retry()
+	check(t, l, lim, 500, 3596)
+}
+
 // Many callers at once, commands that fail halfway or all the way: the limit that
 // may be in force plus what Docker may have been allowed never passes the budget.
 func TestTheSumNeverPassesTheBudget(t *testing.T) {
