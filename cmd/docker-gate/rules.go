@@ -349,6 +349,7 @@ func (g *Gate) held(w http.ResponseWriter, r *http.Request, ref string) (c *Cont
 
 func (g *Gate) ours(c *Container) bool { return c.Labels[taskLabel] == g.Label }
 
+// holdsShare says whether a container with this status holds its share.
 func holdsShare(status string) bool {
 	return status == "running" || status == "restarting" || status == "paused"
 }

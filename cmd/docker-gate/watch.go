@@ -43,12 +43,7 @@ type containerKey struct {
 	id string
 }
 
-// holds says whether a container with this status holds its share.
-func holds(status string) bool {
-	return status == "running" || status == "restarting" || status == "paused"
-}
-
-func held(c Container) Held {
+func heldOf(c Container) Held {
 	return Held{ID: c.ID, Name: c.Name, MB: c.MemoryMB, Started: c.StartedAt, State: c.Status}
 }
 
@@ -85,8 +80,8 @@ func (g *Gate) see(ctx context.Context, id string) (Held, error) {
 	if c == nil {
 		return Held{}, g.Ledger.Seen(turn, Held{ID: id}, false)
 	}
-	h := held(*c)
-	return h, g.Ledger.Seen(turn, h, holds(c.Status))
+	h := heldOf(*c)
+	return h, g.Ledger.Seen(turn, h, holdsShare(c.Status))
 }
 
 // stopExcess stops a container that has no share, at once: as long as it runs,
@@ -181,8 +176,8 @@ func (g *Gate) count(ctx context.Context) ([]Held, error) {
 	}
 	var now []Held
 	for _, c := range all {
-		if holds(c.Status) {
-			now = append(now, held(c))
+		if holdsShare(c.Status) {
+			now = append(now, heldOf(c))
 		}
 	}
 	return g.Ledger.Recount(turn, now), nil

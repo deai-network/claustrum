@@ -241,7 +241,7 @@ func (s *sweep) run(ctx context.Context, d Docker, label string, grace time.Dura
 				wg.Add(1)
 				go func(c Container) {
 					defer wg.Done()
-					if grace > 0 && holds(c.Status) {
+					if grace > 0 && holdsShare(c.Status) {
 						d.Stop(ctx, c.ID, grace)
 					}
 					d.Remove(ctx, c.ID)
