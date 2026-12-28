@@ -23,6 +23,10 @@ help:
 build:
 	CGO_ENABLED=0 go build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o $(BINARY) .
 
+## gate: build a static docker-gate for the host (or GOARCH) into ./docker-gate
+gate:
+	CGO_ENABLED=0 go build $(GOFLAGS) -ldflags '$(LDFLAGS)' -o docker-gate ./cmd/docker-gate
+
 ## test: run the full test suite
 test:
 	go test ./...
@@ -37,7 +41,7 @@ vet:
 
 ## clean: remove build artifacts
 clean:
-	rm -rf $(BINARY) $(DIST)
+	rm -rf $(BINARY) docker-gate $(DIST)
 
 ## release: build static binaries for all platforms, checksum, tag, and publish a GitHub release (requires VERSION=vX.Y.Z and gh)
 release:
@@ -54,4 +58,4 @@ release:
 	git push origin $(VERSION)
 	gh release create $(VERSION) $(DIST)/* --title "claustrum $(VERSION)" --notes "claustrum $(VERSION)"
 
-.PHONY: help build test fmt vet clean release
+.PHONY: help build gate test fmt vet clean release
