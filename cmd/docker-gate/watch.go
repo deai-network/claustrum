@@ -30,11 +30,15 @@ var (
 // dockerWait is how long one question to Docker, or one stop, may take.
 var dockerWait = 10 * time.Second
 
-// unstopped are the containers that did not fit and could not be stopped, by
-// *Gate and id; they are looked at again with every retry.
-var unstopped sync.Map
+// stopWait is how long connect waits for the stops of what does not fit.
+var stopWait = 3 * time.Second
 
-type unstoppedKey struct {
+// Both by *Gate and id. unstopped are the containers that did not fit and could
+// not be stopped; they are looked at again with every retry. beingStopped keeps
+// a second stop of one, and a second notice, away while the first is under way.
+var unstopped, beingStopped sync.Map
+
+type containerKey struct {
 	g  *Gate
 	id string
 }
@@ -63,7 +67,7 @@ func (g *Gate) Look(ctx context.Context, id string) {
 		// what is held stays held
 		log.Printf("looking at a container: %v", err)
 	default:
-		unstopped.Delete(unstoppedKey{g, id})
+		unstopped.Delete(containerKey{g, id})
 	}
 }
 
@@ -88,15 +92,53 @@ func (g *Gate) see(ctx context.Context, id string) (Held, error) {
 // stopExcess stops a container that has no share, at once: as long as it runs,
 // the budget is not kept.
 func (g *Gate) stopExcess(ctx context.Context, h Held) {
+	if _, busy := beingStopped.LoadOrStore(containerKey{g, h.ID}, true); busy {
+		return
+	}
+	if g.stop(ctx, h) {
+		g.Notes.Add("container-stopped", h.Name, h.MB)
+	}
+}
+
+// stop is for whoever has put h into beingStopped; it takes it out again.
+func (g *Gate) stop(ctx context.Context, h Held) bool {
+	key := containerKey{g, h.ID}
+	defer beingStopped.Delete(key)
 	ctx, cancel := context.WithTimeout(ctx, dockerWait)
 	defer cancel()
 	if err := g.Docker.Stop(ctx, h.ID, 0); err != nil {
 		log.Printf("stopping %s, which does not fit: %v", h.Name, err)
-		unstopped.Store(unstoppedKey{g, h.ID}, true)
-		return
+		unstopped.Store(key, true)
+		return false
 	}
-	unstopped.Delete(unstoppedKey{g, h.ID})
-	g.Notes.Add("container-stopped", h.Name, h.MB)
+	unstopped.Delete(key)
+	return true
+}
+
+// stopAll stops them side by side and waits stopWait at most; what takes longer
+// goes on in the background, until ctx ends. The notices keep the order given.
+func (g *Gate) stopAll(ctx context.Context, excess []Held) {
+	before := make(chan struct{})
+	close(before)
+	for _, h := range excess {
+		if _, busy := beingStopped.LoadOrStore(containerKey{g, h.ID}, true); busy {
+			continue
+		}
+		told := make(chan struct{})
+		go func(h Held, before <-chan struct{}) {
+			defer close(told)
+			stopped := g.stop(ctx, h)
+			<-before
+			if stopped {
+				g.Notes.Add("container-stopped", h.Name, h.MB)
+			}
+		}(h, before)
+		before = told
+	}
+	select {
+	case <-before:
+	case <-time.After(stopWait):
+	}
 }
 
 // connect opens the event stream and counts what runs. ready, if given, is asked
@@ -104,7 +146,12 @@ func (g *Gate) stopExcess(ctx context.Context, h Held) {
 // with nothing stopped.
 func (g *Gate) connect(ctx context.Context, ready func() error) (<-chan Event, error) {
 	stream, cancel := context.WithCancel(ctx)
+	// a limit for the opening only, not for the stream
+	opening := time.AfterFunc(dockerWait, cancel)
 	events, err := g.Docker.Events(stream, g.Label)
+	if !opening.Stop() && err == nil {
+		err = context.DeadlineExceeded
+	}
 	var excess []Held
 	if err == nil {
 		excess, err = g.count(ctx)
@@ -117,9 +164,7 @@ func (g *Gate) connect(ctx context.Context, ready func() error) (<-chan Event, e
 		return nil, err
 	}
 	context.AfterFunc(ctx, cancel)
-	for _, h := range excess { // newest first
-		g.stopExcess(ctx, h)
-	}
+	g.stopAll(ctx, excess) // newest first
 	return events, nil
 }
 
@@ -165,7 +210,7 @@ func (g *Gate) watch(ctx context.Context, events <-chan Event) {
 		case <-retry.C:
 			g.Ledger.Retry()
 			unstopped.Range(func(k, _ any) bool {
-				if key := k.(unstoppedKey); key.g == g {
+				if key := k.(containerKey); key.g == g {
 					g.Look(ctx, key.id)
 				}
 				return true

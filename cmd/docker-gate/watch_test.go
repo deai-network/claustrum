@@ -296,3 +296,74 @@ func TestADockerThatHangsDoesNotHoldTheLookForEver(t *testing.T) {
 		t.Error("held", heldNames(g))
 	}
 }
+
+func TestOpeningTheEventStreamHasATimeLimit(t *testing.T) {
+	old := dockerWait
+	dockerWait = 200 * time.Millisecond
+	t.Cleanup(func() { dockerWait = old })
+	f, l := newFakeDocker(t), &fakeLimiter{}
+	release := f.hold("GET", "/events")
+	g := newGate(f, l, 4096)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { _, err := g.connect(ctx, nil); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("no error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("still opening")
+	}
+	release()
+	// the limit is for the opening only: the stream lives on
+	events, err := g.connect(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(400 * time.Millisecond)
+	f.add(ofTask("db", 256))
+	f.stop("db")
+	select {
+	case _, open := <-events:
+		if !open {
+			t.Fatal("the stream was closed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no event")
+	}
+}
+
+func TestExcessIsStoppedSideBySideAndInTheBackground(t *testing.T) {
+	old := stopWait
+	stopWait = 200 * time.Millisecond
+	t.Cleanup(func() { stopWait = old })
+	f, l := newFakeDocker(t), &fakeLimiter{}
+	for _, name := range []string{"a", "b", "c"} {
+		f.add(ofTask(name, 8192))
+	}
+	release := f.hold("POST", "/containers/*/stop")
+	g := newGate(f, l, 4096)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	begin := time.Now()
+	if _, err := g.connect(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(begin); took > 2*time.Second {
+		t.Fatal("waited for the stops:", took)
+	}
+	stops := func() int { return len(f.requestsTo("POST", "/containers/*/stop")) }
+	eventually(t, "all three are asked at once", func() bool { return stops() == 3 })
+	// a look meanwhile neither asks again nor tells again
+	g.Look(ctx, f.get("a").ID)
+	if stops() != 3 {
+		t.Error("asked again:", stops())
+	}
+	release()
+	eventually(t, "all stopped", func() bool { return len(g.Notes.Since(0)) == 3 })
+	if f.get("a").Status != "exited" || f.get("c").Status != "exited" {
+		t.Error("not stopped")
+	}
+}
