@@ -3,6 +3,28 @@
 
 package main
 
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
 // StartOptions are the flags of "start", and of "serve", which "start" runs as
 // its own program with serveArgs(o).
 type StartOptions struct {
@@ -35,11 +57,229 @@ type gateRecord struct {
 	Program  string `json:"program"` // path of the binary
 }
 
+const (
+	clearWait = 15 * time.Second // for what an earlier run left
+	readyWait = 10 * time.Second // for serve to answer
+)
+
 // Start answers a StartAnswer. Errors: no-docker, dir-refused, limit-failed,
 // not-ready.
-func Start(o StartOptions) (any, error) { panic("not built") }
+//
+// With Keep no container and no network is ended; a gate process that is still
+// there is ended all the same, since its sockets are taken over.
+func Start(o StartOptions) (any, error) {
+	// serve runs in /
+	for _, p := range []*string{&o.Record, &o.Dir, &o.Upstream} {
+		abs, err := filepath.Abs(*p)
+		if err != nil {
+			return nil, err
+		}
+		*p = abs
+	}
+	program, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	earlier, earlierErr := readRecord(o.Record)
+	if err := writeRecord(o.Record, gateRecord{V: 1, Dir: o.Dir, Label: o.Label, Upstream: o.Upstream, Program: program}); err != nil {
+		return nil, err
+	}
+	if err := os.Mkdir(o.Dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, &Failure{Code: "dir-refused", Text: err.Error()}
+	}
+	if err := checkDir(o.Dir); err != nil {
+		return nil, err
+	}
+	if err := os.Chmod(o.Dir, 0o700); err != nil {
+		return nil, &Failure{Code: "dir-refused", Text: err.Error()}
+	}
 
-// Serve first sets the agent's limit to the whole budget (fails: limit-failed),
-// then listens on D/d and D/c until it is told to end. When it returns nil,
-// main prints {"ok":true}.
-func Serve(o StartOptions) error { panic("not built") }
+	ctx, cancel := context.WithTimeout(context.Background(), clearWait)
+	defer cancel()
+	if earlierErr == nil && earlier.Dir != o.Dir {
+		endGate(ctx, earlier.Dir)
+		removeDir(earlier.Dir)
+	}
+	endGate(ctx, o.Dir)
+
+	docker := NewDocker(o.Upstream)
+	ended := []string{}
+	if _, err := docker.Of(ctx, o.Label); err != nil {
+		return nil, &Failure{Code: "no-docker", Text: err.Error()}
+	}
+	if !o.Keep {
+		s := &sweep{}
+		s.run(ctx, docker, o.Label, 0)
+		var left []string
+		ended, left, _, _ = s.result()
+		if len(left) > 0 {
+			// serve counts them, and stops what does not fit
+			log.Printf("could not remove: %s", strings.Join(left, " "))
+		}
+	}
+	if err := spawn(program, o); err != nil {
+		return nil, err
+	}
+	return StartAnswer{Socket: filepath.Join(o.Dir, agentSocket), Ended: ended}, nil
+}
+
+func writeRecord(path string, r gateRecord) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	tmp := path + "." + strconv.Itoa(os.Getpid())
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// spawn starts serve in a session of its own and waits until it answers.
+// Nothing of the caller's stays open in it.
+func spawn(program string, o StartOptions) error {
+	out, err := os.OpenFile(filepath.Join(o.Dir, logFile), os.O_RDWR|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	before, err := out.Seek(0, io.SeekEnd)
+	if err != nil {
+		return err
+	}
+	// what this process was given beyond the three standard ones is not passed on
+	fds, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return err
+	}
+	for _, e := range fds {
+		if fd, err := strconv.Atoi(e.Name()); err == nil && fd > 2 {
+			syscall.CloseOnExec(fd)
+		}
+	}
+	cmd := exec.Command(program, serveArgs(o)...)
+	cmd.Dir = "/"
+	cmd.Env = slices.DeleteFunc(os.Environ(), func(v string) bool { return strings.HasPrefix(v, "HOME=") })
+	cmd.Stdout, cmd.Stderr = out, out // Stdin nil: /dev/null
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	if err := cmd.Start(); err != nil {
+		return &Failure{Code: "not-ready", Text: err.Error()}
+	}
+	exited := make(chan struct{})
+	go func() { cmd.Wait(); close(exited) }()
+
+	for end := time.Now().Add(readyWait); time.Now().Before(end); {
+		if _, c, err := ask(o.Dir, controlRequest{Cmd: "status"}, time.Second); err == nil {
+			c.Close()
+			return nil
+		}
+		select {
+		case <-exited:
+			return serveFailure(out, before)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	cmd.Process.Kill()
+	<-exited
+	return &Failure{Code: "not-ready", Text: "the gate did not answer in " + readyWait.String()}
+}
+
+// serveFailure reads the answer line that serve wrote into the log.
+func serveFailure(out *os.File, from int64) error {
+	f := &Failure{Code: "not-ready", Text: "the gate ended at its start; see its log"}
+	lines := bufio.NewScanner(io.NewSectionReader(out, from, 1<<20))
+	for lines.Scan() {
+		var a struct {
+			Error, Text string
+		}
+		if bytes.HasPrefix(lines.Bytes(), []byte(`{"ok":false`)) && json.Unmarshal(lines.Bytes(), &a) == nil &&
+			(a.Error == "no-docker" || a.Error == "limit-failed" || a.Error == "dir-refused") {
+			f.Code, f.Text = a.Error, a.Text
+		}
+	}
+	return f
+}
+
+// Serve counts what runs, which sets the agent's limit (the whole budget when
+// nothing runs, less what runs with --keep), stops what doesn't fit, and only
+// then listens on D/d and D/c, until it is told to end. It fails with
+// "no-docker" or "limit-failed". When it returns nil, main prints {"ok":true}.
+func Serve(o StartOptions) error {
+	if err := checkDir(o.Dir); err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	notes := &Notes{}
+	agent := filepath.Join(o.Dir, agentSocket)
+	g := &Gate{Ledger: NewLedger(o.BudgetMB, NewLimiter(o.LimitCmd, o.UsageCmd, notes)), Docker: NewDocker(o.Upstream),
+		Label: o.Label, Upstream: o.Upstream, Own: agent, Builds: o.Builds, Notes: notes}
+	pid := filepath.Join(o.Dir, pidFile)
+	os.Remove(pid)
+	if err := os.WriteFile(pid, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
+		return err
+	}
+	// count before anybody can ask for a share
+	events, err := g.connect(ctx, func() error {
+		// the limiter notes every limit it could not set
+		for _, n := range notes.Since(0) {
+			if n.Kind == "limit-failed" {
+				return &Failure{Code: "limit-failed", Text: "the agent's limit could not be set to " + strconv.Itoa(n.MB) + " MB"}
+			}
+		}
+		return nil
+	})
+	var f *Failure
+	switch {
+	case errors.As(err, &f):
+		return f
+	case err != nil:
+		return &Failure{Code: "no-docker", Text: err.Error()}
+	}
+	listen := func(path string) (net.Listener, error) {
+		os.Remove(path)
+		l, err := net.Listen("unix", path)
+		if err == nil {
+			err = os.Chmod(path, 0o600)
+		}
+		return l, err
+	}
+	docker, err := listen(agent)
+	if err != nil {
+		return err
+	}
+	defer docker.Close()
+	control, err := listen(filepath.Join(o.Dir, controlSocket))
+	if err != nil {
+		return err
+	}
+	defer control.Close()
+
+	server := &http.Server{Handler: g}
+	failed := make(chan error, 1)
+	go func() { failed <- server.Serve(docker) }()
+	go serveControl(control, g, cancel)
+	log.Printf("started, budget %d MB", o.BudgetMB)
+	watched := make(chan struct{})
+	go func() { defer close(watched); g.watch(ctx, events) }()
+
+	select {
+	case <-ctx.Done():
+		err = nil
+	case err = <-failed:
+		cancel()
+	}
+	server.Close()
+	select {
+	case <-watched:
+	case <-time.After(time.Second):
+	}
+	log.Print("ended")
+	return err
+}
