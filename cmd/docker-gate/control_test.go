@@ -3,10 +3,14 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 )
 
 // controlled serves a gate's control socket in a new folder.
@@ -84,5 +88,44 @@ func TestNobodyToAskIsNotRunning(t *testing.T) {
 		if !errors.As(err, &f) || !slices.Equal([]string{f.Code}, []string{"not-running"}) {
 			t.Error(err)
 		}
+	}
+}
+
+func TestAFolderThatIsNotPrivateIsNotAsked(t *testing.T) {
+	g := newGate(newFakeDocker(t), &fakeLimiter{}, 4096)
+	dir := controlled(t, g)
+	link := filepath.Join(shortDir(t), "D")
+	os.Symlink(dir, link)
+	notRunning := func(d string) {
+		t.Helper()
+		for _, got := range []string{line(Status(d, 0)), line(SetBudget(d, 2048))} {
+			if !strings.HasPrefix(got, `{"ok":false,"error":"not-running"`) {
+				t.Error(d, got)
+			}
+		}
+	}
+	notRunning(link)
+	os.Chmod(dir, 0o755)
+	notRunning(dir)
+}
+
+func TestASilentConnectionHoldsUpNobody(t *testing.T) {
+	dir := controlled(t, newGate(newFakeDocker(t), &fakeLimiter{}, 4096))
+	silent, err := net.Dial("unix", filepath.Join(dir, controlSocket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer silent.Close()
+	begin := time.Now()
+	if _, _, err := ask(dir, controlRequest{Cmd: "status"}, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(begin) > 500*time.Millisecond {
+		t.Error("status waited")
+	}
+	// and it is not held for long
+	silent.SetReadDeadline(time.Now().Add(4 * time.Second))
+	if _, err := silent.Read(make([]byte, 1)); err != io.EOF {
+		t.Error("still open:", err)
 	}
 }

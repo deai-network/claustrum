@@ -59,7 +59,9 @@ type gateRecord struct {
 
 const (
 	clearWait = 15 * time.Second // for what an earlier run left
-	readyWait = 10 * time.Second // for serve to answer
+	// of clearWait, for what lies on another Docker than this start's
+	earlierWait = 5 * time.Second
+	readyWait   = 10 * time.Second // for serve to answer
 )
 
 // Start answers a StartAnswer. Errors: no-docker, dir-refused, limit-failed,
@@ -81,17 +83,17 @@ func Start(o StartOptions) (any, error) {
 		return nil, err
 	}
 	earlier, earlierErr := readRecord(o.Record)
-	if err := writeRecord(o.Record, gateRecord{V: 1, Dir: o.Dir, Label: o.Label, Upstream: o.Upstream, Program: program}); err != nil {
+	// An earlier run on another Docker: what it has there is ended before its
+	// record is replaced.
+	moved := earlierErr == nil && earlier.Upstream != o.Upstream
+	record := gateRecord{V: 1, Dir: o.Dir, Label: o.Label, Upstream: o.Upstream, Program: program}
+	if !moved {
+		if err := writeRecord(o.Record, record); err != nil {
+			return nil, err
+		}
+	}
+	if err := makeDir(o.Dir); err != nil {
 		return nil, err
-	}
-	if err := os.Mkdir(o.Dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
-		return nil, &Failure{Code: "dir-refused", Text: err.Error()}
-	}
-	if err := checkDir(o.Dir); err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(o.Dir, 0o700); err != nil {
-		return nil, &Failure{Code: "dir-refused", Text: err.Error()}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), clearWait)
@@ -102,25 +104,72 @@ func Start(o StartOptions) (any, error) {
 	}
 	endGate(ctx, o.Dir)
 
-	docker := NewDocker(o.Upstream)
 	ended := []string{}
+	if moved {
+		if err := writeRecord(earlierPath(o.Record, earlier), earlier); err != nil {
+			return nil, err
+		}
+	}
+	if !o.Keep {
+		some, stop := context.WithTimeout(ctx, earlierWait)
+		old := clearEarlier(some, o.Record, 0)
+		stop()
+		ended = append(ended, old.ended...)
+		noteInLog(o.Dir, old.failures...)
+	}
+	if moved {
+		if err := writeRecord(o.Record, record); err != nil {
+			return nil, err
+		}
+	}
+
+	docker := NewDocker(o.Upstream)
 	if _, err := docker.Of(ctx, o.Label); err != nil {
 		return nil, &Failure{Code: "no-docker", Text: err.Error()}
 	}
 	if !o.Keep {
 		s := &sweep{}
 		s.run(ctx, docker, o.Label, 0)
-		var left []string
-		ended, left, _, _ = s.result()
+		here, left, _, _ := s.result()
+		ended = append(ended, here...)
 		if len(left) > 0 {
 			// serve counts them, and stops what does not fit
-			log.Printf("could not remove: %s", strings.Join(left, " "))
+			noteInLog(o.Dir, "could not remove: "+strings.Join(left, " "))
 		}
 	}
 	if err := spawn(program, o); err != nil {
 		return nil, err
 	}
 	return StartAnswer{Socket: filepath.Join(o.Dir, agentSocket), Ended: ended}, nil
+}
+
+// makeDir makes D, or takes the one that is there if it is this user's.
+func makeDir(dir string) error {
+	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return &Failure{Code: "dir-refused", Text: err.Error()}
+	}
+	if err := checkDir(dir); err != nil {
+		return err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return &Failure{Code: "dir-refused", Text: err.Error()}
+	}
+	return nil
+}
+
+// noteInLog adds lines to D/log, for what "start" itself has to say.
+func noteInLog(dir string, lines ...string) {
+	if len(lines) == 0 {
+		return
+	}
+	f, err := os.OpenFile(filepath.Join(dir, logFile), os.O_WRONLY|os.O_CREATE|os.O_APPEND|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	for _, line := range lines {
+		log.New(f, "", log.LstdFlags).Print(line)
+	}
 }
 
 func writeRecord(path string, r gateRecord) error {

@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -41,6 +43,8 @@ func End(record string, grace, limit time.Duration) (any, error) {
 	// a grace that would take the whole time leaves none to remove in
 	grace = max(0, min(grace, time.Until(left)-2*time.Second))
 
+	earlier := make(chan earlierResult, 1)
+	go func() { earlier <- clearEarlier(ctx, record, grace) }()
 	sweep := &sweep{}
 	done := make(chan struct{})
 	go func() {
@@ -51,17 +55,31 @@ func End(record string, grace, limit time.Duration) (any, error) {
 	case <-done:
 	case <-ctx.Done():
 	}
+	// the earlier sockets have the same time; a moment more for their answer
+	var old earlierResult
+	select {
+	case old = <-earlier:
+	case <-ctx.Done():
+		select {
+		case old = <-earlier:
+		case <-time.After(limit / 20):
+			old.left = []string{"containers of an earlier run"}
+		}
+	}
 	ended, remaining, listed, clean := sweep.result()
 	if !listed {
 		return nil, &Failure{Code: "no-docker", Text: "Docker does not say which containers there are: " + sweep.failure()}
 	}
-	if clean {
+	ended = append(ended, old.ended...)
+	if !clean && len(remaining) == 0 {
+		remaining = []string{"networks of optio.task=" + r.Label}
+	}
+	remaining = append(remaining, old.left...)
+	if clean && len(old.left) == 0 {
 		removeDir(r.Dir)
 		if err := os.Remove(record); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
-	} else if len(remaining) == 0 {
-		remaining = []string{"networks of optio.task=" + r.Label}
 	}
 	return EndAnswer{Ended: ended, Left: remaining}, nil
 }
@@ -76,6 +94,76 @@ func readRecord(path string) (gateRecord, error) {
 		return r, errors.New("not a record of a gate: " + path)
 	}
 	return r, nil
+}
+
+// A record of an earlier run that named another Docker is kept beside R, as
+// R.old-<8 hex>, until nothing of it is left there.
+const earlierMark = ".old-"
+
+func earlierPath(record string, r gateRecord) string {
+	sum := sha256.Sum256([]byte(r.Upstream + "\x00" + r.Label))
+	return record + earlierMark + hex.EncodeToString(sum[:4])
+}
+
+func earlierRecords(record string) (paths []string) {
+	entries, _ := os.ReadDir(filepath.Dir(record))
+	prefix := filepath.Base(record) + earlierMark
+	for _, e := range entries {
+		if rest, ok := strings.CutPrefix(e.Name(), prefix); ok && len(rest) == 8 {
+			paths = append(paths, filepath.Join(filepath.Dir(record), e.Name()))
+		}
+	}
+	return paths
+}
+
+type earlierResult struct {
+	ended, left []string
+	failures    []string // for the log
+}
+
+// clearEarlier removes what the earlier records name, side by side, and the
+// records of which nothing is left.
+func clearEarlier(ctx context.Context, record string, grace time.Duration) earlierResult {
+	var out earlierResult
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, path := range earlierRecords(record) {
+		r, err := readRecord(path)
+		if err != nil {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d := NewDocker(r.Upstream)
+			s := &sweep{}
+			// Docker is asked once first: one that is not there is not worth
+			// the whole time
+			_, err := s.list(ctx, d, r.Label)
+			if err == nil {
+				s.run(ctx, d, r.Label, grace)
+			}
+			ended, left, _, clean := s.result()
+			mu.Lock()
+			defer mu.Unlock()
+			out.ended = append(out.ended, ended...)
+			if clean {
+				os.Remove(path)
+				return
+			}
+			if len(left) == 0 {
+				left = []string{"containers of optio.task=" + r.Label + " at " + r.Upstream}
+			}
+			out.left = append(out.left, left...)
+			why := "not all could be removed"
+			if err != nil {
+				why = err.Error()
+			}
+			out.failures = append(out.failures, "what an earlier run left at "+r.Upstream+" stays for a later try: "+why)
+		}()
+	}
+	wg.Wait()
+	return out
 }
 
 // sweep removes what the label names, and can be asked how far it is.
@@ -182,10 +270,26 @@ func checkDir(dir string) error {
 	return nil
 }
 
+// privateDir is checkDir for a folder that a gate has made its own: nobody else
+// may enter it.
+func privateDir(dir string) error {
+	if err := checkDir(dir); err != nil {
+		return err
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Perm() != 0o700 {
+		return &Failure{Code: "dir-refused", Text: dir + " is open to others"}
+	}
+	return nil
+}
+
 // removeDir removes what a gate puts into its folder, and the folder if that
 // was all.
 func removeDir(dir string) {
-	if checkDir(dir) != nil {
+	if privateDir(dir) != nil {
 		return
 	}
 	for _, name := range []string{agentSocket, controlSocket, pidFile, logFile} {
@@ -197,7 +301,7 @@ func removeDir(dir string) {
 // endGate ends the gate that runs in dir, if one does: asked over its control
 // socket, and when it does not answer, by the pid it noted.
 func endGate(ctx context.Context, dir string) {
-	if checkDir(dir) != nil {
+	if privateDir(dir) != nil {
 		return
 	}
 	wait := 2 * time.Second
