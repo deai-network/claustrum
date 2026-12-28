@@ -36,6 +36,20 @@ See `docs/` for the current design.
   it they are skipped, so run them in a container without a network and with its
   default protections.
 
+## docker-gate
+
+`cmd/docker-gate` is a second program with a module-internal package of its own; it
+shares no code with the sandbox, and the sandbox's scope above doesn't change by it.
+
+- One promise: the task's own limit plus what its containers hold is never above the
+  budget. When something starts, the task's limit goes down first; when something
+  ends, it goes up after Docker has said so. `ledger.go` keeps the books, and a
+  model test (`ledger_model_test.go`) tries orders of events.
+- Docker's answer decides, never an event's name: after each event the container is
+  looked at.
+- Every command prints one line of JSON (`main.go`); callers go by the codes.
+- Tests run against a fake Docker (`fake_test.go`), never a real one.
+
 ## License
 
 Apache-2.0.

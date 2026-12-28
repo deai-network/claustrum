@@ -249,6 +249,26 @@ command.
 `--no-fs` applies no path rules; it needs `--scope-signals`, `--scope-unix` or
 `--deny-tcp` and cannot be combined with grants (`--unix` is allowed).
 
+### A second program: `docker-gate`
+
+`cmd/docker-gate` is a program of its own, not part of the sandbox. It stands
+between a task's programs and Docker's socket, so that the memory limits of the
+containers they start and the limit of the programs themselves never add up to
+more than one budget:
+
+- every container gets a memory limit; before one starts, the task's own limit is
+  lowered by that much, and raised again when Docker says that it has ended;
+- a container that doesn't fit is refused, with a reason that a person can act on;
+- what would pass the reckoning is refused: swarm services, plugins, builds inside
+  Docker's own service. Image builds run in a builder container of the task's own;
+- everything it makes carries a label, and `docker-gate end` finds and removes it by
+  a record on disk, also after a crash.
+
+It sets the task's own limit through a command that the caller gives it, so it
+needs no rights of its own. Everything else passes unchanged. A program that can
+reach Docker's real socket, or a container that is handed a folder with it, is not
+held by the gate. `make gate` builds it.
+
 ## Build
 
     make build      # static binary for the host
