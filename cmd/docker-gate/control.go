@@ -35,42 +35,38 @@ type controlRequest struct {
 	BudgetMB int    `json:"budgetMb,omitempty"`
 }
 
-// askWait is how long an answer may take; set-budget runs the limit command.
-const askWait = 25 * time.Second
+const (
+	askWait     = 25 * time.Second // for an answer; set-budget runs the limit command
+	requestWait = 2 * time.Second  // for a request to arrive
+)
 
 // serveControl answers on the control socket until l is closed. stop ends serve.
 func serveControl(l net.Listener, g *Gate, stop func()) {
-	var stopping []net.Conn // held open until the process ends
-	ch := make(chan net.Conn)
-	go func() {
-		defer close(ch)
-		for {
-			c, err := l.Accept()
-			if err != nil {
-				return
-			}
-			ch <- c
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
 		}
-	}()
-	for c := range ch {
-		c.SetDeadline(time.Now().Add(askWait))
-		var q controlRequest
-		line, err := bufio.NewReader(io.LimitReader(c, 4096)).ReadBytes('\n')
-		if err != nil || json.Unmarshal(line, &q) != nil {
-			c.Close()
-			continue
-		}
-		if q.Cmd == "stop" {
-			c.Write(answerLine(nil, nil))
-			stopping = append(stopping, c)
-			stop()
-			continue
-		}
-		go func() {
-			defer c.Close()
-			c.Write(answerLine(g.answer(q)))
-		}()
+		go g.control(c, stop)
 	}
+}
+
+func (g *Gate) control(c net.Conn, stop func()) {
+	c.SetReadDeadline(time.Now().Add(requestWait))
+	var q controlRequest
+	line, err := bufio.NewReader(io.LimitReader(c, 4096)).ReadBytes('\n')
+	if err != nil || json.Unmarshal(line, &q) != nil {
+		c.Close()
+		return
+	}
+	c.SetWriteDeadline(time.Now().Add(askWait))
+	if q.Cmd == "stop" {
+		c.Write(answerLine(nil, nil))
+		stop()
+		select {} // the connection closes when the process ends
+	}
+	defer c.Close()
+	c.Write(answerLine(g.answer(q)))
 }
 
 func (g *Gate) answer(q controlRequest) (any, error) {
@@ -109,6 +105,11 @@ func (g *Gate) answer(q controlRequest) (any, error) {
 func ask(dir string, q controlRequest, wait time.Duration) (map[string]json.RawMessage, net.Conn, error) {
 	notRunning := func(err error) error {
 		return &Failure{Code: "not-running", Text: "no gate answers: " + err.Error()}
+	}
+	// D lies in /tmp under a name that can be guessed: whoever else made it is
+	// not to be believed
+	if err := privateDir(dir); err != nil {
+		return nil, nil, notRunning(err)
 	}
 	c, err := net.DialTimeout("unix", filepath.Join(dir, controlSocket), wait)
 	if err != nil {

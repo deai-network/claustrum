@@ -1,7 +1,9 @@
 package main
 
 import (
+	"net"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -111,5 +113,145 @@ func TestEndWithoutDockerKeepsTheRecord(t *testing.T) {
 	}
 	if _, err := os.Stat(r); err != nil {
 		t.Error("the record is gone", err)
+	}
+}
+
+// An end asks a gate only in a folder that is private.
+func TestEndAsksNobodyInAFolderThatIsNotPrivate(t *testing.T) {
+	f := newFakeDocker(t)
+	r := record(t, f)
+	rec, err := readRecord(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Mkdir(rec.Dir, 0o700)
+	l, err := net.Listen("unix", filepath.Join(rec.Dir, controlSocket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	os.Chmod(rec.Dir, 0o755)
+	asked := make(chan struct{}, 1)
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			asked <- struct{}{}
+			c.Close()
+		}
+	}()
+	if got := line(End(r, 0, 2*time.Second)); !strings.HasPrefix(got, `{"ok":true`) {
+		t.Error(got)
+	}
+	select {
+	case <-asked:
+		t.Error("asked")
+	default:
+	}
+}
+
+// moved is a gate that was started against one Docker, crashed, and is started
+// against another.
+func moved(t *testing.T) (e *env, before *fakeDocker) {
+	t.Helper()
+	e = newEnv(t)
+	e.mustStart()
+	kill(e.pid())
+	before = e.f
+	left := ofTask("db", 1024)
+	left.Restart = "always"
+	before.add(left)
+	e.f = newFakeDocker(t)
+	e.o.Upstream = e.f.socket
+	return e, before
+}
+
+func kept(e *env) []string {
+	m, _ := filepath.Glob(e.o.Record + ".old-*")
+	return m
+}
+
+func TestStartEndsWhatIsOnTheEarlierSocket(t *testing.T) {
+	e, before := moved(t)
+	m := e.mustStart()
+	if !slices.Equal(ended(m), []string{"db"}) || before.get("db").Status != "" {
+		t.Error(m, before.get("db").Status)
+	}
+	if r, _ := readRecord(e.o.Record); r.Upstream != e.f.socket || len(kept(e)) != 0 {
+		t.Error(r, kept(e))
+	}
+}
+
+func TestAnEarlierSocketThatCannotBeReachedIsTriedAgain(t *testing.T) {
+	for _, by := range []string{"start", "end"} {
+		e, before := moved(t)
+		before.down()
+		e.mustStart()
+		if r, _ := readRecord(e.o.Record); r.Upstream != e.f.socket {
+			t.Fatal("the new record", r)
+		}
+		if len(kept(e)) != 1 {
+			t.Fatal("kept", kept(e))
+		}
+		if r, _ := readRecord(kept(e)[0]); r.Upstream != before.socket {
+			t.Error("kept", r)
+		}
+		if b, _ := os.ReadFile(filepath.Join(e.o.Dir, logFile)); !strings.Contains(string(b), before.socket) {
+			t.Errorf("the log does not say it: %s", b)
+		}
+		if by == "end" {
+			// while it can't be reached, the records stay
+			m := e.run("end", "--record", e.o.Record, "--grace-s", "0", "--limit-s", "2")
+			if m["ok"] != true || len(m["left"].([]any)) != 1 || len(kept(e)) != 1 {
+				t.Error(m, kept(e))
+			}
+			if _, err := os.Stat(e.o.Record); err != nil {
+				t.Error("the record is gone", err)
+			}
+		}
+		before.up()
+		var m map[string]any
+		if by == "start" {
+			m = e.mustStart()
+		} else {
+			m = e.run("end", "--record", e.o.Record, "--grace-s", "0", "--limit-s", "10")
+		}
+		if !slices.Equal(ended(m), []string{"db"}) || before.get("db").Status != "" || len(kept(e)) != 0 {
+			t.Error(by, m, kept(e))
+		}
+	}
+}
+
+func TestKeepEndsNothingOnTheEarlierSocketButRemembersIt(t *testing.T) {
+	e, before := moved(t)
+	e.o.Keep = true
+	e.mustStart()
+	if before.get("db").Status != "running" || len(kept(e)) != 1 {
+		t.Error(before.get("db").Status, kept(e))
+	}
+}
+
+// The earlier socket has end's whole time, however fast the current one is done,
+// and also when the current one is away.
+func TestEndGivesTheEarlierSocketItsTime(t *testing.T) {
+	for _, away := range []bool{false, true} {
+		f, before := newFakeDocker(t), newFakeDocker(t)
+		r := record(t, f)
+		old := gateRecord{V: 1, Dir: "/nowhere", Label: "v", Upstream: before.socket}
+		if err := writeRecord(earlierPath(r, old), old); err != nil {
+			t.Fatal(err)
+		}
+		before.add(ofTask("db", 256))
+		if away {
+			f.down()
+		}
+		release := before.hold("DELETE", "/containers/*")
+		time.AfterFunc(900*time.Millisecond, release)
+		got := line(End(r, 0, 4*time.Second))
+		want := `{"ok":true,"ended":["db"],"left":[]}`
+		if away {
+			want = `{"ok":false,"error":"no-docker"`
+		}
+		if !strings.HasPrefix(got, want) || before.get("db").Status != "" {
+			t.Error(away, got, before.get("db").Status)
+		}
 	}
 }
