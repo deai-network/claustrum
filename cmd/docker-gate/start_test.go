@@ -421,3 +421,44 @@ func TestStartDoesNotWaitForSlowStops(t *testing.T) {
 	release()
 	eventually(t, "stopped", func() bool { return e.f.get("a").Status == "exited" && e.f.get("c").Status == "exited" })
 }
+
+// The whole gate: what the agent starts and stops moves its limit.
+func TestARunThroughTheWholeGate(t *testing.T) {
+	e := newEnv(t)
+	e.mustStart()
+	socket := filepath.Join(e.o.Dir, agentSocket)
+	c := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{DisableKeepAlives: true,
+		Dial: func(_, _ string) (net.Conn, error) { return net.Dial("unix", socket) }}}
+	post := func(path, body string) (int, string) {
+		t.Helper()
+		r, err := c.Post("http://docker/v1.45"+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		b, _ := io.ReadAll(r.Body)
+		return r.StatusCode, string(b)
+	}
+	for _, name := range []string{"db", "big"} {
+		mb := map[string]int{"db": 1024, "big": 3500}[name]
+		if code, b := post("/containers/create?name="+name,
+			`{"Image":"x","HostConfig":{"Memory":`+strconv.Itoa(mb*mib)+`}}`); code != 201 {
+			t.Fatal(code, b)
+		}
+	}
+	if code, b := post("/containers/db/start", ""); code != 204 || e.limit() != "3072" {
+		t.Fatal(code, b, e.limit())
+	}
+	if code, b := post("/containers/big/start", ""); code != 403 || !strings.Contains(b, "optio: ") || e.limit() != "3072" {
+		t.Error(code, b, e.limit())
+	}
+	m := e.run("status", "--dir", e.o.Dir)
+	if m["agentMb"] != 3072.0 || len(m["containers"].([]any)) != 1 {
+		t.Error(m)
+	}
+	e.f.stop("db") // not through the gate
+	eventually(t, "the share is free", func() bool { return e.limit() == "4096" })
+	if m := e.run("end", "--record", e.o.Record, "--grace-s", "0", "--limit-s", "10"); !slices.Equal(ended(m), []string{"big", "db"}) {
+		t.Error(m)
+	}
+}
