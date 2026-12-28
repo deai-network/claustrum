@@ -9,11 +9,25 @@
 //	{"cmd":"set-budget","budgetMb":4096} -> SetBudgetAnswer; errors held (with
 //	                                        "containersMb"), limit-failed
 //	{"cmd":"stop"}                       -> {"ok":true}, then serve ends; the
-//	                                        containers are not touched
+//	                                        containers are not touched. The
+//	                                        connection closes when serve's
+//	                                        process has gone.
 //
 // A socket that can't be asked: error "not-running".
 
 package main
+
+import (
+	"bufio"
+	"cmp"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"path/filepath"
+	"slices"
+	"time"
+)
 
 type controlRequest struct {
 	Cmd      string `json:"cmd"`
@@ -21,8 +35,138 @@ type controlRequest struct {
 	BudgetMB int    `json:"budgetMb,omitempty"`
 }
 
+// askWait is how long an answer may take; set-budget runs the limit command.
+const askWait = 25 * time.Second
+
+// serveControl answers on the control socket until l is closed. stop ends serve.
+func serveControl(l net.Listener, g *Gate, stop func()) {
+	var stopping []net.Conn // held open until the process ends
+	ch := make(chan net.Conn)
+	go func() {
+		defer close(ch)
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			ch <- c
+		}
+	}()
+	for c := range ch {
+		c.SetDeadline(time.Now().Add(askWait))
+		var q controlRequest
+		line, err := bufio.NewReader(io.LimitReader(c, 4096)).ReadBytes('\n')
+		if err != nil || json.Unmarshal(line, &q) != nil {
+			c.Close()
+			continue
+		}
+		if q.Cmd == "stop" {
+			c.Write(answerLine(nil, nil))
+			stopping = append(stopping, c)
+			stop()
+			continue
+		}
+		go func() {
+			defer c.Close()
+			c.Write(answerLine(g.answer(q)))
+		}()
+	}
+}
+
+func (g *Gate) answer(q controlRequest) (any, error) {
+	switch q.Cmd {
+	case "status":
+		s := g.Ledger.Snapshot()
+		slices.SortFunc(s.Held, func(a, b Held) int { return cmp.Compare(a.Name, b.Name) })
+		a := StatusAnswer{BudgetMB: s.BudgetMB, AgentMB: s.AgentMB, Containers: []ContainerLine{},
+			Notices: g.Notes.Since(q.Since)}
+		for _, h := range s.Held {
+			a.Containers = append(a.Containers, ContainerLine{Name: h.Name, MB: h.MB, State: h.State})
+		}
+		return a, nil
+	case "set-budget":
+		if err := g.Ledger.SetBudget(q.BudgetMB); err != nil {
+			var r *Refusal
+			if !errors.As(err, &r) {
+				return nil, &Failure{Code: "limit-failed", Text: err.Error()}
+			}
+			if r.Code != "held" {
+				return nil, r
+			}
+			sum := 0
+			for _, h := range g.Ledger.Snapshot().Held {
+				sum += h.MB
+			}
+			return nil, &Failure{Code: r.Code, Text: r.Text, Extra: map[string]any{"containersMb": sum}}
+		}
+		return SetBudgetAnswer{AgentMB: g.Ledger.Snapshot().AgentMB}, nil
+	}
+	return nil, &Failure{Code: "failed", Text: "unknown request"}
+}
+
+// ask sends one request to the gate of dir and reads its answer line into the
+// map. The connection is returned open.
+func ask(dir string, q controlRequest, wait time.Duration) (map[string]json.RawMessage, net.Conn, error) {
+	notRunning := func(err error) error {
+		return &Failure{Code: "not-running", Text: "no gate answers: " + err.Error()}
+	}
+	c, err := net.DialTimeout("unix", filepath.Join(dir, controlSocket), wait)
+	if err != nil {
+		return nil, nil, notRunning(err)
+	}
+	c.SetDeadline(time.Now().Add(wait))
+	b, _ := json.Marshal(q)
+	var line []byte
+	if _, err = c.Write(append(b, '\n')); err == nil {
+		line, err = bufio.NewReader(c).ReadBytes('\n')
+	}
+	var m map[string]json.RawMessage
+	if err == nil {
+		err = json.Unmarshal(line, &m)
+	}
+	if err != nil {
+		c.Close()
+		return nil, nil, notRunning(err)
+	}
+	return m, c, nil
+}
+
+// askInto asks and fills answer, or returns the gate's error.
+func askInto(dir string, q controlRequest, answer any) error {
+	m, c, err := ask(dir, q, askWait)
+	if err != nil {
+		return err
+	}
+	c.Close()
+	whole, _ := json.Marshal(m)
+	if string(m["ok"]) == "true" {
+		return json.Unmarshal(whole, answer)
+	}
+	f := &Failure{Extra: map[string]any{}}
+	json.Unmarshal(m["error"], &f.Code)
+	json.Unmarshal(m["text"], &f.Text)
+	for k, v := range m {
+		if k != "ok" && k != "error" && k != "text" {
+			f.Extra[k] = v
+		}
+	}
+	return f
+}
+
 // Status answers a StatusAnswer.
-func Status(dir string, since int) (any, error) { panic("not built") }
+func Status(dir string, since int) (any, error) {
+	var a StatusAnswer
+	if err := askInto(dir, controlRequest{Cmd: "status", Since: since}, &a); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
 
 // SetBudget answers a SetBudgetAnswer.
-func SetBudget(dir string, mb int) (any, error) { panic("not built") }
+func SetBudget(dir string, mb int) (any, error) {
+	var a SetBudgetAnswer
+	if err := askInto(dir, controlRequest{Cmd: "set-budget", BudgetMB: mb}, &a); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
