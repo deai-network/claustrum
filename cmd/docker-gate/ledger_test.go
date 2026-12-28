@@ -135,8 +135,8 @@ func TestUseThatCannotBeToldIsRefused(t *testing.T) {
 	lim.useErr = errors.New("gone")
 	_, err := l.Begin("a", "db", 512)
 	refused(t, err, "use-unknown")
-	refused(t, l.Seen(Held{ID: "b", MB: 512}, true), "use-unknown")
-	if ex := l.Recount([]Held{{ID: "c", MB: 512}}); len(ex) != 1 {
+	refused(t, l.Seen(l.Turn(), Held{ID: "b", MB: 512}, true), "use-unknown")
+	if ex := l.Recount(l.Turn(), []Held{{ID: "c", MB: 512}}); len(ex) != 1 {
 		t.Fatalf("excess %v", ex)
 	}
 	check(t, l, lim, 0, 4096)
@@ -161,7 +161,7 @@ func TestAFailedRaisingIsRepeatedByRetry(t *testing.T) {
 	take(t, l, "a", 1024)
 	l.Retry()
 	lim.change(func(f *fakeLimiter) { f.setErr = errors.New("no") })
-	if err := l.Seen(Held{ID: "a"}, false); err != nil {
+	if err := l.Seen(l.Turn(), Held{ID: "a"}, false); err != nil {
 		t.Fatal(err)
 	}
 	check(t, l, lim, 0, 3072)
@@ -201,8 +201,8 @@ func TestABudgetOf511NeverFitsAContainer(t *testing.T) {
 func TestALateEndDoesNotFreeAnOpenClaim(t *testing.T) {
 	l, lim := newTestLedger(4096, 0)
 	c := mustBegin(t, l, "a", 1024)
-	l.Seen(Held{ID: "a"}, false)
-	if ex := l.Recount(nil); len(ex) != 0 {
+	l.Seen(l.Turn(), Held{ID: "a"}, false)
+	if ex := l.Recount(l.Turn(), nil); len(ex) != 0 {
 		t.Fatalf("excess %v", ex)
 	}
 	check(t, l, lim, 1024, 3072)
@@ -237,15 +237,15 @@ func TestTwoClaimsOfOneContainer(t *testing.T) {
 
 func TestARunningContainerWithoutAShareIsTakenOrRefused(t *testing.T) {
 	l, lim := newTestLedger(2048, 0)
-	if err := l.Seen(Held{ID: "a", Name: "db", MB: 1024, State: "running"}, true); err != nil {
+	if err := l.Seen(l.Turn(), Held{ID: "a", Name: "db", MB: 1024, State: "running"}, true); err != nil {
 		t.Fatal(err)
 	}
 	check(t, l, lim, 1024, 1024)
-	refused(t, l.Seen(Held{ID: "b", MB: 1024, State: "running"}, true), "no-room")
-	refused(t, l.Seen(Held{ID: "c", MB: 0, State: "running"}, true), "no-limit")
+	refused(t, l.Seen(l.Turn(), Held{ID: "b", MB: 1024, State: "running"}, true), "no-room")
+	refused(t, l.Seen(l.Turn(), Held{ID: "c", MB: 0, State: "running"}, true), "no-limit")
 	check(t, l, lim, 1024, 1024)
 	lim.change(func(f *fakeLimiter) { f.setErr = errors.New("no") })
-	refused(t, l.Seen(Held{ID: "d", MB: 256, State: "running"}, true), "limit-failed")
+	refused(t, l.Seen(l.Turn(), Held{ID: "d", MB: 256, State: "running"}, true), "limit-failed")
 	if s := l.Snapshot(); len(s.Held) != 1 || s.Held[0].Name != "db" || s.Held[0].State != "running" {
 		t.Fatalf("held %+v", s.Held)
 	}
@@ -254,21 +254,21 @@ func TestARunningContainerWithoutAShareIsTakenOrRefused(t *testing.T) {
 func TestSeenFollowsTheSizeAnInspectSays(t *testing.T) {
 	l, lim := newTestLedger(4096, 0)
 	take(t, l, "a", 1024)
-	if err := l.Seen(Held{ID: "a", MB: 512, State: "paused"}, true); err != nil {
+	if err := l.Seen(l.Turn(), Held{ID: "a", MB: 512, State: "paused"}, true); err != nil {
 		t.Fatal(err)
 	}
 	check(t, l, lim, 512, 3584)
-	if err := l.Seen(Held{ID: "a", MB: 2048}, true); err != nil {
+	if err := l.Seen(l.Turn(), Held{ID: "a", MB: 2048}, true); err != nil {
 		t.Fatal(err)
 	}
 	check(t, l, lim, 2048, 2048)
-	refused(t, l.Seen(Held{ID: "a", MB: 4000}, true), "no-room")
+	refused(t, l.Seen(l.Turn(), Held{ID: "a", MB: 4000}, true), "no-room")
 	check(t, l, lim, 2048, 2048)
 }
 
 func TestRecountNeverSqueezesBelowUse(t *testing.T) {
 	l, lim := newTestLedger(4096, 2000) // the agent's limit must stay >= 2223
-	ex := l.Recount([]Held{{ID: "a", MB: 1024}, {ID: "b", MB: 1024}})
+	ex := l.Recount(l.Turn(), []Held{{ID: "a", MB: 1024}, {ID: "b", MB: 1024}})
 	if len(ex) != 1 {
 		t.Fatalf("excess %v", ex)
 	}
@@ -279,7 +279,7 @@ func TestRecountNamesTheNewestAsExcess(t *testing.T) {
 	l, lim := newTestLedger(2048, 0)
 	take(t, l, "gone", 512)
 	at := func(s int) time.Time { return time.Unix(int64(s), 0) }
-	ex := l.Recount([]Held{
+	ex := l.Recount(l.Turn(), []Held{
 		{ID: "new", MB: 768, Started: at(30)},
 		{ID: "old", MB: 1024, Started: at(10)},
 		{ID: "newest", MB: 512, Started: at(40)},
@@ -294,7 +294,7 @@ func TestRecountNamesTheNewestAsExcess(t *testing.T) {
 	}
 	check(t, l, lim, 1792, 256)
 	// Held ones stay, whatever their age.
-	if ex := l.Recount([]Held{{ID: "old", MB: 1024}, {ID: "mid", MB: 768}}); len(ex) != 0 {
+	if ex := l.Recount(l.Turn(), []Held{{ID: "old", MB: 1024}, {ID: "mid", MB: 768}}); len(ex) != 0 {
 		t.Fatalf("excess %v", ex)
 	}
 	check(t, l, lim, 1792, 256)
@@ -302,7 +302,7 @@ func TestRecountNamesTheNewestAsExcess(t *testing.T) {
 
 func TestRecountSetsTheLimitAlsoWhenNothingChanged(t *testing.T) {
 	l, lim := newTestLedger(2048, 0)
-	l.Recount(nil)
+	l.Recount(l.Turn(), nil)
 	if got := lim.calls(); !slices.Equal(got, []int{2048}) {
 		t.Fatalf("calls %v", got)
 	}
@@ -312,7 +312,7 @@ func TestRecountWithAFailedCommandTakesNothingNew(t *testing.T) {
 	l, lim := newTestLedger(4096, 0)
 	take(t, l, "a", 1024)
 	lim.change(func(f *fakeLimiter) { f.setErr = errors.New("no") })
-	ex := l.Recount([]Held{{ID: "a", MB: 2048}, {ID: "b", MB: 512}})
+	ex := l.Recount(l.Turn(), []Held{{ID: "a", MB: 2048}, {ID: "b", MB: 512}})
 	if len(ex) != 2 {
 		t.Fatalf("excess %v", ex)
 	}
@@ -357,6 +357,67 @@ func TestGrowingLowersTheAgentFirstShrinkingRaisesItLast(t *testing.T) {
 	check(t, l, lim, 512, 3584)
 }
 
+func TestAnOldCreatedAnswerAfterAFinishedStartFreesNothing(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	turn := l.Turn() // Docker is asked here and says "created"
+	take(t, l, "a", 1024)
+	if err := l.Seen(turn, Held{ID: "a", State: "created"}, false); err != nil {
+		t.Fatal(err)
+	}
+	check(t, l, lim, 1024, 3072)
+	// An answer asked for after the start counts.
+	l.Seen(l.Turn(), Held{ID: "a"}, false)
+	check(t, l, lim, 0, 4096)
+}
+
+func TestAnAnswerAskedWhileAClaimWasOpenIsPassedOverAfterItsEnd(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	c := mustBegin(t, l, "a", 1024)
+	turn := l.Turn()
+	c.Done(true)
+	l.Seen(turn, Held{ID: "a"}, false)
+	if ex := l.Recount(turn, nil); len(ex) != 0 {
+		t.Fatalf("excess %v", ex)
+	}
+	check(t, l, lim, 1024, 3072)
+}
+
+func TestAnOldListDoesNotTouchWhatStartedOrEndedMeanwhile(t *testing.T) {
+	l, lim := newTestLedger(2048, 0)
+	take(t, l, "steady", 256)
+	take(t, l, "shrunk", 512)
+	turn := l.Turn()                           // the list is asked for here
+	take(t, l, "new", 512)                     // started meanwhile: not in the list
+	take(t, l, "shrunk", 256)                  // resized: the list has the old size
+	mustBegin(t, l, "failed", 256).Done(false) // and one start that failed
+	ex := l.Recount(turn, []Held{
+		{ID: "shrunk", MB: 1500}, // would not fit: neither taken nor excess
+		{ID: "failed", MB: 256},  // neither taken
+	})
+	if len(ex) != 0 {
+		t.Fatalf("excess %v", ex)
+	}
+	// "steady" is gone and freed; the others keep what they have.
+	check(t, l, lim, 768, 1280)
+}
+
+// A stop is no claim, so the turn does not guard against it: an answer older
+// than the stop takes the share again. The sum stays within the budget (the
+// agent's limit goes down for it), and the next look frees it.
+func TestAnOldRunningAnswerAfterAFinishedStopIsHarmless(t *testing.T) {
+	l, lim := newTestLedger(4096, 0)
+	take(t, l, "a", 1024)
+	turn := l.Turn()                       // says "running"
+	l.Seen(l.Turn(), Held{ID: "a"}, false) // the stop is seen first
+	check(t, l, lim, 0, 4096)
+	if err := l.Seen(turn, Held{ID: "a", MB: 1024, State: "running"}, true); err != nil {
+		t.Fatal(err)
+	}
+	check(t, l, lim, 1024, 3072)
+	l.Seen(l.Turn(), Held{ID: "a"}, false)
+	check(t, l, lim, 0, 4096)
+}
+
 // Many callers at once, commands that fail halfway or all the way: the limit that
 // may be in force plus what Docker may have been allowed never passes the budget.
 func TestTheSumNeverPassesTheBudget(t *testing.T) {
@@ -378,7 +439,7 @@ func TestTheSumNeverPassesTheBudget(t *testing.T) {
 				lim.running(id, mb) // Docker has it now
 				c.Done(true)
 				lim.running(id, 0)
-				l.Seen(Held{ID: id}, false)
+				l.Seen(l.Turn(), Held{ID: id}, false)
 				l.Retry()
 			}
 		}()
