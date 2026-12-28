@@ -53,6 +53,11 @@ type Ledger struct {
 	// dirty: a command failed, so the limit may not be budget - held. It is
 	// never above it for long: Retry sets it.
 	dirty bool
+	// turn counts every claim begun and ended; touched says for each id the
+	// turn of its last one. An entry outlives its share: an old answer about
+	// the id may still arrive.
+	turn    int
+	touched map[string]int
 }
 
 // share is what one container holds: the larger of what it holds for good and
@@ -89,7 +94,7 @@ type Snapshot struct {
 // NewLedger does not touch the limit: that is at most the budget already, or
 // the first Recount sets it.
 func NewLedger(budgetMB int, lim Limiter) *Ledger {
-	return &Ledger{budget: budgetMB, lim: lim, shares: map[string]*share{}}
+	return &Ledger{budget: budgetMB, lim: lim, shares: map[string]*share{}, touched: map[string]int{}}
 }
 
 // DefaultMB is the limit of a container that names none: a quarter of the
@@ -191,6 +196,30 @@ func (l *Ledger) drop(id string) {
 	}
 }
 
+// Turn is asked before Docker is asked, and handed to Seen or Recount with the
+// answer. It guards against claims only: a container that is stopped or removed
+// ends no claim, so a "running" answer that is older than such an end, and seen
+// after it, takes the share again until the next look. That is within the
+// budget; whoever looks can rule it out by asking and telling one at a time.
+func (l *Ledger) Turn() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.turn
+}
+
+// touch notes that a claim of id began or ended. l.mu is held.
+func (l *Ledger) touch(id string) {
+	l.turn++
+	l.touched[id] = l.turn
+}
+
+// passedOver: an answer asked at turn says nothing about id, since a claim of
+// it is open, or began or ended afterwards. l.mu is held.
+func (l *Ledger) passedOver(turn int, id string) bool {
+	s := l.shares[id]
+	return l.touched[id] > turn || s != nil && len(s.claims) > 0
+}
+
 // Begin claims mb for the container, or refuses (*Refusal). A new share or a
 // larger one: the agent's limit goes down first.
 func (l *Ledger) Begin(id, name string, mb int) (*Claim, error) {
@@ -208,6 +237,7 @@ func (l *Ledger) Begin(id, name string, mb int) (*Claim, error) {
 		l.drop(id)
 		return nil, errNotLowered
 	}
+	l.touch(id)
 	return c, nil
 }
 
@@ -226,6 +256,7 @@ func (c *Claim) Done(ok bool) {
 	}
 	before := l.held()
 	delete(s.claims, c)
+	l.touch(c.id)
 	if ok {
 		s.committed = c.mb
 		if s.info.State == "" {
@@ -244,12 +275,11 @@ func (c *Claim) Done(ok bool) {
 // Seen takes what an inspect says: holds and no share yet: taken through the
 // same test, *Refusal when it doesn't fit; not holds: freed. A share whose size
 // the inspect gives differently follows it, a larger one through the same test.
-// While a claim is open, nothing is taken from the inspect.
-func (l *Ledger) Seen(h Held, holds bool) error {
+// An answer that is passedOver changes nothing.
+func (l *Ledger) Seen(turn int, h Held, holds bool) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	s := l.shares[h.ID]
-	if s != nil && len(s.claims) > 0 {
+	if l.passedOver(turn, h.ID) {
 		return nil
 	}
 	before := l.held()
@@ -263,7 +293,7 @@ func (l *Ledger) Seen(h Held, holds bool) error {
 	if err := l.room(h.ID, h.MB); err != nil {
 		return err
 	}
-	s = l.entry(h)
+	s := l.entry(h)
 	had := s.committed
 	s.committed = h.MB
 	switch after := l.held(); {
@@ -279,17 +309,18 @@ func (l *Ledger) Seen(h Held, holds bool) error {
 
 // Recount takes the containers that hold now: held ones stay, gone ones are
 // freed, new ones go through the same test, oldest first; what doesn't fit is
-// returned, newest first. It always sets the agent's limit; when that fails,
+// returned, newest first. An id that is passedOver is neither freed nor taken
+// nor returned: its share stays as it is. It always sets the agent's limit; when that fails,
 // nothing new or larger is taken.
-func (l *Ledger) Recount(now []Held) (excess []Held) {
+func (l *Ledger) Recount(turn int, now []Held) (excess []Held) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	there := map[string]bool{}
 	for _, h := range now {
 		there[h.ID] = true
 	}
-	for id, s := range l.shares {
-		if !there[id] && len(s.claims) == 0 {
+	for id := range l.shares {
+		if !there[id] && !l.passedOver(turn, id) {
 			delete(l.shares, id)
 		}
 	}
@@ -301,7 +332,7 @@ func (l *Ledger) Recount(now []Held) (excess []Held) {
 	}
 	var grown []taken
 	for _, h := range now {
-		if s := l.shares[h.ID]; s != nil && len(s.claims) > 0 {
+		if l.passedOver(turn, h.ID) {
 			continue
 		}
 		if l.room(h.ID, h.MB) != nil {
@@ -343,7 +374,9 @@ func (l *Ledger) SetBudget(mb int) error {
 	l.budget = old
 	l.dirty = true
 	if mb > old {
-		l.apply() // half done, the limit would be above the old budget
+		// Half done, the limit would be above the old budget, which stays the
+		// wanted figure: set it now, and if that fails too, Retry does.
+		l.apply()
 	}
 	return &Refusal{Code: "limit-failed", Text: "optio: the agent's memory limit could not be set."}
 }
