@@ -23,12 +23,12 @@ import (
 
 // Gate is one task's gate. It is not to be copied.
 type Gate struct {
-	Ledger   *Ledger
+	Ledger   *Ledger // nil: the gate only counts
 	Docker   Docker
 	Label    string // the value of the label optio.task
 	Upstream string // Docker's real socket
 	Own      string // the gate's own socket, D/a/d
-	Builds   string // "refuse" or "count-not"
+	Builds   string // "refuse" or "count-not"; without a Ledger, builds pass
 	Notes    *Notes
 
 	looking sync.Mutex                           // one Look at a time (watch.go)
@@ -118,7 +118,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case updatePath.MatchString(p):
 			g.update(w, r, version, updatePath.FindStringSubmatch(p)[1])
 			return
-		case p == "/build" || p == "/session" || p == "/grpc":
+		case (p == "/build" || p == "/session" || p == "/grpc") && g.Ledger != nil:
 			if g.Builds != "count-not" {
 				refuse403(w, "optio: Docker's own builder can't be limited, so it can't be used in this task. "+
 					"Where the task has an image builder of its own, `docker build` works with it: leave "+
@@ -130,10 +130,12 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				g.Notes.Add("build-uncounted", "", 0)
 			}
 		case under(p, "/services") || p == "/swarm/init" || p == "/swarm/join":
-			refuse403(w, "optio: swarm services can't be used in this task: their containers' memory can't be counted")
+			g.refuseUncounted(w, "optio: swarm services can't be used in this task: their containers' memory can't be counted",
+				"optio: swarm services can't be used in this task: what they run can't be tracked")
 			return
 		case under(p, "/plugins"):
-			refuse403(w, "optio: Docker plugins can't be installed or changed in this task: their memory can't be counted")
+			g.refuseUncounted(w, "optio: Docker plugins can't be installed or changed in this task: their memory can't be counted",
+				"optio: Docker plugins can't be installed or changed in this task: what they run can't be tracked")
 			return
 		}
 	}
@@ -147,6 +149,16 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		g.pass(w, r)
 	}
+}
+
+// refuseUncounted refuses what a gate can't follow: budget is the text of one
+// with a budget, counting that of one without.
+func (g *Gate) refuseUncounted(w http.ResponseWriter, budget, counting string) {
+	if g.Ledger == nil {
+		refuse403(w, counting)
+		return
+	}
+	refuse403(w, budget)
 }
 
 func under(p, root string) bool { return p == root || strings.HasPrefix(p, root+"/") }

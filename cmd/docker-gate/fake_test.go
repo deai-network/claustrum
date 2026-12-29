@@ -90,6 +90,7 @@ type fakeContainer struct {
 	Binds                           []string
 	Mounts                          []map[string]any
 	ExecIDs                         []string // the execs that run in it
+	Used, Cache                     int64    // memory: what stats says
 
 	exits int
 }
@@ -803,6 +804,13 @@ func (f *fakeDocker) containersRoute(w http.ResponseWriter, r *http.Request, par
 	switch action {
 	case "GET json":
 		reply(w, 200, inspect(c))
+	case "GET stats":
+		if !holding(c.Status) {
+			reply(w, 200, map[string]any{"memory_stats": map[string]any{}})
+			return
+		}
+		reply(w, 200, map[string]any{"memory_stats": map[string]any{"usage": c.Used,
+			"stats": map[string]any{"inactive_file": c.Cache}}})
 	case "POST start":
 		switch {
 		case c.Status == "running":

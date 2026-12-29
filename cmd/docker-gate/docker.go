@@ -23,7 +23,7 @@ const taskLabel = "optio.task"
 // Container is what an inspect says. ID is always the full one: requests carry
 // names and short ids, the ledger's key is this.
 type Container struct {
-	ID, Name, Status        string
+	ID, Name, Status, Image string
 	Labels                  map[string]string
 	MemoryMB, ReservationMB int
 	AutoRemove              bool
@@ -37,6 +37,7 @@ type Container struct {
 type Docker interface {
 	Inspect(ctx context.Context, idOrName string) (*Container, error) // nil, nil: none
 	Of(ctx context.Context, label string) ([]Container, error)        // all states, each inspected
+	UsedMB(ctx context.Context, id string) (int, error)               // what a running one uses
 	Stop(ctx context.Context, id string, grace time.Duration) error
 	Remove(ctx context.Context, id string) error // force, volumes stay
 	RemoveNetworks(ctx context.Context, label string) error
@@ -135,8 +136,11 @@ func (d docker) Inspect(ctx context.Context, idOrName string) (*Container, error
 	var in struct {
 		ID, Name string
 		ExecIDs  []string
-		Config   struct{ Labels map[string]string }
-		State    struct {
+		Config   struct {
+			Image  string
+			Labels map[string]string
+		}
+		State struct {
 			Status    string
 			StartedAt time.Time
 		}
@@ -155,7 +159,7 @@ func (d docker) Inspect(ctx context.Context, idOrName string) (*Container, error
 	if in.ID == "" {
 		return nil, errors.New("docker: an inspect without an id")
 	}
-	return &Container{ID: in.ID, Name: strings.TrimPrefix(in.Name, "/"), Status: in.State.Status,
+	return &Container{ID: in.ID, Name: strings.TrimPrefix(in.Name, "/"), Status: in.State.Status, Image: in.Config.Image,
 		Labels: in.Config.Labels, MemoryMB: megabytes(in.HostConfig.Memory),
 		ReservationMB: megabytes(in.HostConfig.MemoryReservation), AutoRemove: in.HostConfig.AutoRemove,
 		NeverStarted: in.State.StartedAt.IsZero(), ExecIDs: in.ExecIDs, StartedAt: in.State.StartedAt}, nil
@@ -188,6 +192,29 @@ func (d docker) Of(ctx context.Context, label string) ([]Container, error) {
 		}
 	}
 	return out, nil
+}
+
+// UsedMB is the container's memory less the file cache it can give back, as
+// "docker stats" says it.
+func (d docker) UsedMB(ctx context.Context, id string) (int, error) {
+	var in struct {
+		Memory struct {
+			Usage int64
+			Stats struct {
+				InactiveFile      int64 `json:"inactive_file"`       // cgroup v2
+				TotalInactiveFile int64 `json:"total_inactive_file"` // v1
+			}
+		} `json:"memory_stats"`
+	}
+	q := url.Values{"stream": {"false"}, "one-shot": {"true"}}
+	if err := d.read(ctx, "GET", "/containers/"+id+"/stats", q, &in); err != nil {
+		return 0, err
+	}
+	if in.Memory.Usage <= 0 {
+		return 0, errors.New("docker: no memory figures")
+	}
+	cache := max(in.Memory.Stats.InactiveFile, in.Memory.Stats.TotalInactiveFile)
+	return megabytes(max(in.Memory.Usage-cache, 0)), nil
 }
 
 // Stop: one that is stopped already (304) or gone (404) is no error.

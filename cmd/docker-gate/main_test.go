@@ -23,6 +23,8 @@ func spy(t *testing.T, answer any, err error) *[]any {
 		*calls = append(*calls, "set-budget", d, mb, keepUse)
 		return answer, err
 	}
+	commands.stop = func(r string) (any, error) { *calls = append(*calls, "stop", r); return answer, err }
+	commands.list = func(r string) (any, error) { *calls = append(*calls, "list", r); return answer, err }
 	commands.end = func(r string, g, l time.Duration) (any, error) {
 		*calls = append(*calls, "end", r, g, l)
 		return answer, err
@@ -58,6 +60,11 @@ func TestUsageErrorsExit2(t *testing.T) {
 		{"end", "--record", "R", "--grace-s", "-1", "--limit-s", "1"},
 		{"end", "--record", "R", "--grace-s", "0", "--limit-s", "0"},
 		with("--builds", "maybe"), with("--dir", ""), with("--budget-mb", "0"), with("tail"),
+		{"stop"}, {"list"}, with("--count-only"),
+		{"start", "--record", "R", "--dir", "D", "--label", "V", "--upstream", "S", "--count-only", "--builds", "refuse"},
+		{"start", "--record", "R", "--dir", "D", "--label", "V", "--upstream", "S", "--count-only", "--limit-cmd", "x"},
+		{"start", "--record", "R", "--dir", "D", "--label", "V", "--upstream", "S", "--count-only", "--usage-cmd", "x"},
+		{"start", "--record", "R", "--dir", "D", "--label", "V", "--upstream", "S", "--count-only", "--budget-mb", "0"},
 	} {
 		calls := spy(t, nil, nil)
 		var out bytes.Buffer
@@ -80,10 +87,15 @@ func TestEachCommandsFlagsParse(t *testing.T) {
 	kept.Keep = true
 	quick := o
 	quick.IdleEvery = 3 * time.Second
+	counting := StartOptions{Record: "R", Dir: "D", Label: "V", Upstream: "S", CountOnly: true}
 	for _, c := range []struct {
 		argv []string
 		want []any
 	}{
+		{[]string{"start", "--record", "R", "--dir", "D", "--label", "V", "--upstream", "S", "--count-only"}, []any{"start", counting}},
+		{serveArgs(counting), []any{"serve", counting}},
+		{[]string{"stop", "--record", "R"}, []any{"stop", "R"}},
+		{[]string{"list", "--record", "R"}, []any{"list", "R"}},
 		{append([]string{"start"}, startWords...), []any{"start", o}},
 		{append(append([]string{"start"}, startWords...), "--keep"), []any{"start", kept}},
 		{serveArgs(o), []any{"serve", o}},
@@ -120,7 +132,7 @@ func TestTheAnswerIsOneLine(t *testing.T) {
 	}{
 		{SetBudgetAnswer{AgentMB: 7}, nil, 0, `{"ok":true,"agentMb":7}`},
 		{map[string]any{}, nil, 0, `{"ok":true}`},
-		{StatusAnswer{BudgetMB: 8192, AgentMB: 7168, Containers: []ContainerLine{{Name: "db", MB: 1024, State: "running"}},
+		{StatusAnswer{BudgetMB: ptr(8192), AgentMB: ptr(7168), Containers: []ContainerLine{{Name: "db", MB: 1024, State: "running"}},
 			Notices: []Note{{N: 3, Kind: "container-oom", Name: "db", MB: 1024}}}, nil, 0,
 			`{"ok":true,"budgetMb":8192,"agentMb":7168,"containers":[{"name":"db","mb":1024,"state":"running"}],"notices":[{"n":3,"kind":"container-oom","name":"db","mb":1024}]}`},
 		{EndAnswer{Ended: []string{"a"}, Left: []string{}}, nil, 0, `{"ok":true,"ended":["a"],"left":[]}`},
@@ -151,3 +163,5 @@ func TestVersionNamesTheTag(t *testing.T) {
 		t.Errorf("exit %d, %q", code, out.String())
 	}
 }
+
+func ptr[T any](v T) *T { return &v }

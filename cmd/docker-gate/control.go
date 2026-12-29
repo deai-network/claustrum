@@ -16,6 +16,10 @@
 //	                                        connection closes when serve's
 //	                                        process has gone.
 //
+// A gate that only counts answers status with "budgetMb" and "agentMb" null and
+// asks Docker what runs (error no-docker); "mb" is 0 for a container without a
+// limit. set-budget: error "no-budget".
+//
 // A socket that can't be asked: error "not-running".
 
 package main
@@ -23,6 +27,7 @@ package main
 import (
 	"bufio"
 	"cmp"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -76,15 +81,21 @@ func (g *Gate) control(c net.Conn, stop func()) {
 func (g *Gate) answer(q controlRequest) (any, error) {
 	switch q.Cmd {
 	case "status":
+		if g.Ledger == nil {
+			return g.counted(q.Since)
+		}
 		s := g.Ledger.Snapshot()
 		slices.SortFunc(s.Held, func(a, b Held) int { return cmp.Compare(a.Name, b.Name) })
-		a := StatusAnswer{BudgetMB: s.BudgetMB, AgentMB: s.AgentMB, Containers: []ContainerLine{},
+		a := StatusAnswer{BudgetMB: &s.BudgetMB, AgentMB: &s.AgentMB, Containers: []ContainerLine{},
 			Notices: g.Notes.Since(q.Since)}
 		for _, h := range s.Held {
 			a.Containers = append(a.Containers, ContainerLine{Name: h.Name, MB: h.MB, State: h.State})
 		}
 		return a, nil
 	case "set-budget":
+		if g.Ledger == nil {
+			return nil, &Failure{Code: noBudget, Text: "optio: this gate counts only: it has no memory budget to change"}
+		}
 		if err := g.Ledger.SetBudget(q.BudgetMB, q.KeepUse); err != nil {
 			var r *Refusal
 			if !errors.As(err, &r) {
@@ -102,6 +113,24 @@ func (g *Gate) answer(q controlRequest) (any, error) {
 		return SetBudgetAnswer{AgentMB: g.Ledger.Snapshot().AgentMB}, nil
 	}
 	return nil, &Failure{Code: "failed", Text: "unknown request"}
+}
+
+// counted is status without a budget: what runs, as Docker says it now.
+func (g *Gate) counted(since int) (any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), dockerWait)
+	defer cancel()
+	all, err := g.Docker.Of(ctx, g.Label)
+	if err != nil {
+		return nil, &Failure{Code: "no-docker", Text: err.Error()}
+	}
+	a := StatusAnswer{Containers: []ContainerLine{}, Notices: g.Notes.Since(since)}
+	for _, c := range all {
+		if holdsShare(c.Status) {
+			a.Containers = append(a.Containers, ContainerLine{Name: c.Name, MB: c.MemoryMB, State: c.Status})
+		}
+	}
+	slices.SortFunc(a.Containers, func(x, y ContainerLine) int { return cmp.Compare(x.Name, y.Name) })
+	return a, nil
 }
 
 // ask sends one request to the gate of dir and reads its answer line into the

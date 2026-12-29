@@ -10,6 +10,10 @@
 //
 // connect asks for the stream before it counts, so that nothing that happens
 // between the two is lost; the events are read after the count.
+//
+// The first count, at the gate's start, takes over what runs or fails; later
+// ones stop what doesn't fit. A gate that only counts keeps no books: of the
+// events it tells the "oom" ones.
 
 package main
 
@@ -136,9 +140,9 @@ func (g *Gate) stopAll(ctx context.Context, excess []Held) {
 	}
 }
 
-// connect opens the event stream and counts what runs. ready, if given, is asked
-// between the count and the stopping of what doesn't fit; its error ends here,
-// with nothing stopped.
+// connect opens the event stream and counts what runs. ready, if given, says
+// that this is the gate's start: what runs has to be taken over whole, and ready
+// is asked after the count; an error of either ends here, with nothing stopped.
 func (g *Gate) connect(ctx context.Context, ready func() error) (<-chan Event, error) {
 	stream, cancel := context.WithCancel(ctx)
 	// a limit for the opening only, not for the stream
@@ -148,8 +152,8 @@ func (g *Gate) connect(ctx context.Context, ready func() error) (<-chan Event, e
 		err = context.DeadlineExceeded
 	}
 	var excess []Held
-	if err == nil {
-		excess, err = g.count(ctx)
+	if err == nil && g.Ledger != nil {
+		excess, err = g.count(ctx, ready != nil)
 	}
 	if err == nil && ready != nil {
 		err = ready()
@@ -163,8 +167,9 @@ func (g *Gate) connect(ctx context.Context, ready func() error) (<-chan Event, e
 	return events, nil
 }
 
-// count tells the ledger what runs now; it answers what doesn't fit.
-func (g *Gate) count(ctx context.Context) ([]Held, error) {
+// count tells the ledger what runs now; it answers what doesn't fit. With
+// takeOver nothing may be left out: see Ledger.TakeOver.
+func (g *Gate) count(ctx context.Context, takeOver bool) ([]Held, error) {
 	g.looking.Lock()
 	defer g.looking.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, dockerWait)
@@ -178,6 +183,11 @@ func (g *Gate) count(ctx context.Context) ([]Held, error) {
 	for _, c := range all {
 		if holdsShare(c.Status) {
 			now = append(now, heldOf(c))
+		}
+	}
+	if takeOver {
+		if err := g.Ledger.TakeOver(now); err != nil {
+			return nil, err
 		}
 	}
 	return g.Ledger.Recount(turn, now), nil
@@ -203,7 +213,9 @@ func (g *Gate) watch(ctx context.Context, events <-chan Event) {
 				events = nil
 			}
 		case <-retry.C:
-			g.Ledger.Retry()
+			if g.Ledger != nil {
+				g.Ledger.Retry()
+			}
 			unstopped.Range(func(k, _ any) bool {
 				if key := k.(containerKey); key.g == g {
 					g.Look(ctx, key.id)
@@ -222,7 +234,9 @@ func (g *Gate) watch(ctx context.Context, events <-chan Event) {
 					g.noteOOM(ctx, e)
 				}
 			case "start", "die", "stop", "kill", "update", "pause", "unpause", "destroy":
-				g.Look(ctx, e.ID)
+				if g.Ledger != nil {
+					g.Look(ctx, e.ID)
+				}
 			}
 		}
 	}

@@ -171,65 +171,45 @@ func kept(e *env) []string {
 	return m
 }
 
-func TestStartEndsWhatIsOnTheEarlierSocket(t *testing.T) {
+// A start ends no container, on the earlier socket either: end does.
+func TestStartKeepsWhatIsOnTheEarlierSocketForEnd(t *testing.T) {
 	e, before := moved(t)
 	m := e.mustStart()
-	if !slices.Equal(ended(m), []string{"db"}) || before.get("db").Status != "" {
-		t.Error(m, before.get("db").Status)
+	if len(ended(m)) != 0 || before.get("db").Status != "running" || len(kept(e)) != 1 {
+		t.Error(m, before.get("db").Status, kept(e))
 	}
-	if r, _ := readRecord(e.o.Record); r.Upstream != e.f.socket || len(kept(e)) != 0 {
-		t.Error(r, kept(e))
+	if r, _ := readRecord(e.o.Record); r.Upstream != e.f.socket {
+		t.Error("the new record", r)
 	}
 }
 
 func TestAnEarlierSocketThatCannotBeReachedIsTriedAgain(t *testing.T) {
-	for _, by := range []string{"start", "end"} {
-		e, before := moved(t)
-		before.down()
-		dead := deadSocket(t, before.socket)
-		e.mustStart()
-		if r, _ := readRecord(e.o.Record); r.Upstream != e.f.socket {
-			t.Fatal("the new record", r)
-		}
-		if len(kept(e)) != 1 {
-			t.Fatal("kept", kept(e))
-		}
-		if r, _ := readRecord(kept(e)[0]); r.Upstream != before.socket {
-			t.Error("kept", r)
-		}
-		if b, _ := os.ReadFile(filepath.Join(e.o.Dir, logFile)); !strings.Contains(string(b), before.socket) {
-			t.Errorf("the log does not say it: %s", b)
-		}
-		if by == "end" {
-			// while it can't be reached, the records stay
-			m := e.run("end", "--record", e.o.Record, "--grace-s", "0", "--limit-s", "2")
-			if m["ok"] != true || len(m["left"].([]any)) != 1 || len(kept(e)) != 1 {
-				t.Error(m, kept(e))
-			}
-			if _, err := os.Stat(e.o.Record); err != nil {
-				t.Error("the record is gone", err)
-			}
-		}
-		dead()
-		before.up()
-		var m map[string]any
-		if by == "start" {
-			m = e.mustStart()
-		} else {
-			m = e.run("end", "--record", e.o.Record, "--grace-s", "0", "--limit-s", "10")
-		}
-		if !slices.Equal(ended(m), []string{"db"}) || before.get("db").Status != "" || len(kept(e)) != 0 {
-			t.Error(by, m, kept(e))
-		}
-	}
-}
-
-func TestKeepEndsNothingOnTheEarlierSocketButRemembersIt(t *testing.T) {
 	e, before := moved(t)
-	e.o.Keep = true
+	before.down()
+	dead := deadSocket(t, before.socket)
 	e.mustStart()
-	if before.get("db").Status != "running" || len(kept(e)) != 1 {
-		t.Error(before.get("db").Status, kept(e))
+	if len(kept(e)) != 1 {
+		t.Fatal("kept", kept(e))
+	}
+	if r, _ := readRecord(kept(e)[0]); r.Upstream != before.socket {
+		t.Error("kept", r)
+	}
+	if b, _ := os.ReadFile(filepath.Join(e.o.Dir, logFile)); !strings.Contains(string(b), before.socket) {
+		t.Errorf("the log does not say it: %s", b)
+	}
+	// while it can't be reached, the records stay
+	m := e.run("end", "--record", e.o.Record, "--grace-s", "0", "--limit-s", "2")
+	if m["ok"] != true || len(m["left"].([]any)) != 1 || len(kept(e)) != 1 {
+		t.Error(m, kept(e))
+	}
+	if _, err := os.Stat(e.o.Record); err != nil {
+		t.Error("the record is gone", err)
+	}
+	dead()
+	before.up()
+	m = e.run("end", "--record", e.o.Record, "--grace-s", "0", "--limit-s", "10")
+	if !slices.Equal(ended(m), []string{"db"}) || before.get("db").Status != "" || len(kept(e)) != 0 {
+		t.Error(m, kept(e))
 	}
 }
 

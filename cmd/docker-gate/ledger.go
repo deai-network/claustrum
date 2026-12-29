@@ -6,6 +6,7 @@ import (
 	"cmp"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -392,6 +393,58 @@ func (l *Ledger) Recount(turn int, now []Held) (excess []Held) {
 	}
 	slices.SortStableFunc(excess, func(a, b Held) int { return b.Started.Compare(a.Started) })
 	return excess
+}
+
+// The codes of a start that can't take over what runs.
+const (
+	containersHold = "containers-hold"
+	useUnknown     = "use-unknown"
+)
+
+// TakeOver says whether all of now can be counted as it runs, with the test of
+// every share: nothing is changed. The error is a *Failure: "containers-hold"
+// with the names of those in the way, or "use-unknown".
+func (l *Ledger) TakeOver(now []Held) error {
+	if len(now) == 0 {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	sum := 0
+	var all, unlimited []string
+	for _, h := range now {
+		sum += h.MB
+		all = append(all, h.Name)
+		if h.MB <= 0 {
+			unlimited = append(unlimited, h.Name)
+		}
+	}
+	slices.Sort(all)
+	slices.Sort(unlimited)
+	hold := func(names []string, why string) error {
+		return &Failure{Code: containersHold, Text: fmt.Sprintf("optio: %s: %s. Nothing was stopped: stop or remove "+
+			"them, or give the task more memory.", why, strings.Join(names, ", ")),
+			Extra: map[string]any{"containers": names, "containersMb": sum}}
+	}
+	tooMuch := fmt.Sprintf("the containers that run already hold %d MB of this task's memory budget (%d MB), "+
+		"and %d MB always stay with the agent", sum, l.budget, agentMinMB)
+	switch {
+	case sum > l.budget-agentMinMB:
+		return hold(all, tooMuch)
+	case len(unlimited) > 0:
+		return hold(unlimited, "these containers run without a memory limit, so they can't be counted in this "+
+			"task's memory budget")
+	}
+	use, err := l.lim.UseMB()
+	if err != nil {
+		return &Failure{Code: useUnknown, Text: "optio: how much of this task's memory budget the agent's programs " +
+			"use can't be told right now, so the containers that run can't be counted. Try again."}
+	}
+	if l.budget-sum < agentKeeps(use) {
+		return hold(all, fmt.Sprintf("the containers that run already hold %d MB of this task's memory budget "+
+			"(%d MB), too much beside the %d MB that the agent's programs use", sum, l.budget, use))
+	}
+	return nil
 }
 
 // SetBudget changes the budget, or refuses (*Refusal, code "held"; code

@@ -246,19 +246,19 @@ func (e *env) networks() string {
 	return strings.TrimSpace(s)
 }
 
-func TestStartEndsWhatACrashedRunLeft(t *testing.T) {
+func TestStartTakesOverWhatACrashedRunLeft(t *testing.T) {
 	e, old := crashed(t)
 	m := e.mustStart()
-	if !slices.Equal(ended(m), []string{"db"}) {
+	if len(ended(m)) != 0 {
 		t.Error(m)
 	}
 	if !gone(old) || e.pid() == old {
 		t.Error("the old gate lives")
 	}
-	if e.f.get("db").Status != "" || e.f.get("other").Status != "running" || e.networks() != "[]" {
-		t.Error("left:", e.f.get("db").Status, e.networks())
+	if e.f.get("db").Status != "running" || e.f.get("other").Status != "running" || e.networks() == "[]" {
+		t.Error("ended:", e.f.get("db").Status, e.networks())
 	}
-	if e.limit() != "4096" {
+	if e.limit() != "3072" {
 		t.Error("limit", e.limit())
 	}
 }
@@ -379,7 +379,7 @@ func TestNothingIsStoppedWhenTheLimitCannotBeSet(t *testing.T) {
 	e.o.Keep = true
 	e.o.LimitCmd = "exit 1"
 	e.f.add(ofTask("db", 1024))
-	e.f.add(ofTask("big", 8192))
+	e.f.add(ofTask("big", 2048))
 	if m := e.start(); m["error"] != "limit-failed" {
 		t.Fatal(m)
 	}
@@ -404,22 +404,6 @@ func TestAnotherProgramNamingTheFolderIsNeverKilled(t *testing.T) {
 	if n, _ := syscall.Wait4(shell.Process.Pid, &s, syscall.WNOHANG, nil); n != 0 {
 		t.Fatal("it was killed")
 	}
-}
-
-func TestStartDoesNotWaitForSlowStops(t *testing.T) {
-	e := newEnv(t)
-	e.o.Keep = true
-	for _, name := range []string{"a", "b", "c"} {
-		e.f.add(ofTask(name, 8192))
-	}
-	release := e.f.hold("POST", "/containers/*/stop")
-	begin := time.Now()
-	e.mustStart()
-	if took := time.Since(begin); took > 8*time.Second {
-		t.Error("took", took)
-	}
-	release()
-	eventually(t, "stopped", func() bool { return e.f.get("a").Status == "exited" && e.f.get("c").Status == "exited" })
 }
 
 // The whole gate: what the agent starts and stops moves its limit.

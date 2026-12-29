@@ -1,5 +1,6 @@
-// start.go: "start" clears what an earlier run left and runs "serve"; "serve"
-// is the running gate.
+// start.go: "start" removes the image builder that an earlier run left and runs
+// "serve"; "serve" is the running gate. The task's containers, networks and
+// volumes are never ended by a start: the gate takes them over and counts them.
 
 package main
 
@@ -32,11 +33,17 @@ type StartOptions struct {
 	Dir      string // D: the gate's folder
 	Label    string // the value of the label optio.task
 	Upstream string // Docker's real socket
-	BudgetMB int
-	Builds   string // "refuse" or "count-not"
-	LimitCmd string
-	UsageCmd string
-	Keep     bool // end nothing of an earlier run; what runs is counted
+	// CountOnly: the gate has no budget; BudgetMB, Builds, LimitCmd and
+	// UsageCmd are not given
+	CountOnly bool
+	BudgetMB  int
+	Builds    string // "refuse" or "count-not"
+	LimitCmd  string
+	UsageCmd  string
+	// Keep leaves an earlier run's image builder and buildx's folder for it,
+	// for a gate that is started again while its task runs. The task's
+	// containers are left with or without it.
+	Keep bool
 	// IdleEvery is how often the builder is looked at; 0: idleLookEvery. For
 	// tests only.
 	IdleEvery time.Duration
@@ -65,17 +72,18 @@ type gateRecord struct {
 }
 
 const (
-	clearWait = 15 * time.Second // for what an earlier run left
+	clearWait = 15 * time.Second // for what an earlier run left, and for "stop"
 	// of clearWait, for what lies on another Docker than this start's
 	earlierWait = 5 * time.Second
 	readyWait   = 10 * time.Second // for serve to answer
 )
 
-// Start answers a StartAnswer. Errors: no-docker, dir-refused, limit-failed,
-// not-ready.
+// Start answers a StartAnswer; Ended names the image builder if one was removed.
+// Errors: no-docker, dir-refused, limit-failed, not-ready, and with a budget
+// containers-hold (with "containers", their names, and "containersMb") and
+// use-unknown, when what runs can't be taken over: nothing is stopped then.
 //
-// With Keep no container and no network is ended; a gate process that is still
-// there is ended all the same, since its sockets are taken over.
+// A gate process that is still there is ended, since its sockets are taken over.
 func Start(o StartOptions) (any, error) {
 	// serve runs in /
 	for _, p := range []*string{&o.Record, &o.Dir, &o.Upstream} {
@@ -125,10 +133,16 @@ func Start(o StartOptions) (any, error) {
 	}
 	if !o.Keep {
 		some, stop := context.WithTimeout(ctx, earlierWait)
-		old := clearEarlier(some, o.Record, 0, false)
+		old := removeEarlierBuilders(some, o.Record)
 		stop()
 		ended = append(ended, old.ended...)
 		noteInLog(o.Dir, old.failures...)
+	} else {
+		for _, path := range earlierRecords(o.Record) {
+			if r, err := readRecord(path); err == nil {
+				noteInLog(o.Dir, "what an earlier run left at "+r.Upstream+" stays until its end")
+			}
+		}
 	}
 	if moved {
 		if err := writeRecord(o.Record, record); err != nil {
@@ -141,21 +155,22 @@ func Start(o StartOptions) (any, error) {
 		return nil, &Failure{Code: "no-docker", Text: err.Error()}
 	}
 	if !o.Keep {
-		s := &sweep{}
-		s.run(ctx, docker, o.Label, 0)
-		here, left, _, _ := s.result()
-		ended = append(ended, here...)
-		if len(left) > 0 {
-			// serve counts them, and stops what does not fit
-			noteInLog(o.Dir, "could not remove: "+strings.Join(left, " "))
-		}
-		if v := s.stuckVolume(); v != "" {
-			noteInLog(o.Dir, "could not remove the volume "+v)
+		removed, left := removeBuilder(ctx, docker, o.Label)
+		ended = append(ended, removed...)
+		for _, l := range left {
+			noteInLog(o.Dir, "could not remove "+l)
 		}
 	}
 	answer := StartAnswer{Socket: filepath.Join(o.Dir, agentSocket), Ended: ended}
-	// without B there is no builder, and the gate starts all the same
-	if err := makeBuildxDir(o.Dir, o.Keep); err != nil {
+	// A gate that only counts gives the task no builder: Docker's own serves.
+	// Without B there is none either, and the gate starts all the same.
+	if o.CountOnly {
+		if !o.Keep {
+			if err := removeBuildxDir(o.Dir); err != nil {
+				noteInLog(o.Dir, "could not remove the builder's folder: "+err.Error())
+			}
+		}
+	} else if err := makeBuildxDir(o.Dir, o.Keep); err != nil {
 		noteInLog(o.Dir, "no folder for the image builder: "+err.Error())
 	} else {
 		answer.Builder, answer.BuildxConfig = builderName(o.Label), buildxDir(o.Dir)
@@ -265,20 +280,27 @@ func serveFailure(out *os.File, from int64) error {
 	lines := bufio.NewScanner(io.NewSectionReader(out, from, 1<<20))
 	for lines.Scan() {
 		var a struct {
-			Error, Text string
+			Error, Text  string
+			Containers   []string
+			ContainersMB int
 		}
 		if bytes.HasPrefix(lines.Bytes(), []byte(`{"ok":false`)) && json.Unmarshal(lines.Bytes(), &a) == nil &&
-			(a.Error == "no-docker" || a.Error == "limit-failed" || a.Error == "dir-refused") {
+			(a.Error == "no-docker" || a.Error == "limit-failed" || a.Error == "dir-refused" ||
+				a.Error == containersHold || a.Error == useUnknown) {
 			f.Code, f.Text = a.Error, a.Text
+			if a.Containers != nil {
+				f.Extra = map[string]any{"containers": a.Containers, "containersMb": a.ContainersMB}
+			}
 		}
 	}
 	return f
 }
 
-// Serve counts what runs, which sets the agent's limit (the whole budget when
-// nothing runs, less what runs with --keep), stops what doesn't fit, and only
-// then listens on D/a/d and D/c, until it is told to end. It fails with
-// "no-docker" or "limit-failed". When it returns nil, main prints {"ok":true}.
+// Serve counts what runs, which sets the agent's limit (the whole budget less
+// what runs), and only then listens on D/a/d and D/c, until it is told to end.
+// It fails with "no-docker" or "limit-failed", and when what runs does not fit
+// with "containers-hold" or "use-unknown": nothing is stopped. A gate that only
+// counts sets no limit. When it returns nil, main prints {"ok":true}.
 func Serve(o StartOptions) error {
 	for _, dir := range []string{o.Dir, filepath.Join(o.Dir, agentDir)} {
 		if err := checkDir(dir); err != nil {
@@ -292,9 +314,11 @@ func Serve(o StartOptions) error {
 
 	notes := &Notes{}
 	agent := filepath.Join(o.Dir, agentSocket)
-	g := &Gate{Ledger: NewLedger(o.BudgetMB, NewLimiter(o.LimitCmd, o.UsageCmd, notes)), Docker: NewDocker(o.Upstream),
-		Label: o.Label, Upstream: o.Upstream, Own: agent, Builds: o.Builds, Notes: notes}
-	g.Ledger.builder = builderContainer(o.Label)
+	g := &Gate{Docker: NewDocker(o.Upstream), Label: o.Label, Upstream: o.Upstream, Own: agent, Builds: o.Builds, Notes: notes}
+	if !o.CountOnly {
+		g.Ledger = NewLedger(o.BudgetMB, NewLimiter(o.LimitCmd, o.UsageCmd, notes))
+		g.Ledger.builder = builderContainer(o.Label)
+	}
 	pid := filepath.Join(o.Dir, pidFile)
 	os.Remove(pid)
 	if err := os.WriteFile(pid, []byte(strconv.Itoa(os.Getpid())), 0o600); err != nil {
@@ -329,6 +353,9 @@ func Serve(o StartOptions) error {
 	if err != nil {
 		return err
 	}
+	// The socket's name stays when the gate ends: a container that mounted it
+	// and is started meanwhile would make Docker put a folder there.
+	docker.(*net.UnixListener).SetUnlinkOnClose(false)
 	defer docker.Close()
 	control, err := listen(filepath.Join(o.Dir, controlSocket))
 	if err != nil {
@@ -340,10 +367,16 @@ func Serve(o StartOptions) error {
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(docker) }()
 	go serveControl(control, g, cancel)
-	log.Printf("started, budget %d MB", o.BudgetMB)
+	if o.CountOnly {
+		log.Print("started, counting only")
+	} else {
+		log.Printf("started, budget %d MB", o.BudgetMB)
+	}
 	watched := make(chan struct{})
 	go func() { defer close(watched); g.watch(ctx, events) }()
-	go g.stopIdleBuilder(ctx, o.IdleEvery)
+	if !o.CountOnly {
+		go g.stopIdleBuilder(ctx, o.IdleEvery)
+	}
 
 	select {
 	case <-ctx.Done():

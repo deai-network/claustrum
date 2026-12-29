@@ -203,7 +203,11 @@ func (o object) labels() (object, error) {
 
 // POST /containers/create
 func (g *Gate) create(w http.ResponseWriter, r *http.Request) {
-	body, err := g.judgeCreate(r)
+	judge := g.judgeCreate
+	if g.Ledger == nil {
+		judge = g.judgeCounted
+	}
+	body, err := judge(r)
 	if err != nil {
 		fail(w, err)
 		return
@@ -253,6 +257,29 @@ func (g *Gate) judgeCreate(r *http.Request) ([]byte, error) {
 	}
 	top.set("HostConfig", host)
 	if err := g.label(top); err != nil {
+		return nil, err
+	}
+	return encode(top), nil
+}
+
+// judgeCounted is judgeCreate without a budget: what the client says of memory
+// stays as it is.
+func (g *Gate) judgeCounted(r *http.Request) ([]byte, error) {
+	top, _, err := readObject(r)
+	if err != nil {
+		return nil, err
+	}
+	host, err := top.child("HostConfig")
+	if err == nil {
+		err = g.ownSocket(host)
+	}
+	if err == nil {
+		if len(host) > 0 {
+			top.set("HostConfig", host)
+		}
+		err = g.label(top)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return encode(top), nil
@@ -388,6 +415,10 @@ func (g *Gate) start(w http.ResponseWriter, r *http.Request, version, ref, verb 
 		refuse403(w, "optio: a "+verb+" with a body is not passed on")
 		return
 	}
+	if g.Ledger == nil {
+		g.send(w, r, nil)
+		return
+	}
 	c, release := g.held(w, r, ref)
 	if c == nil {
 		return
@@ -417,6 +448,10 @@ func (g *Gate) start(w http.ResponseWriter, r *http.Request, version, ref, verb 
 
 // POST /containers/{id}/update
 func (g *Gate) update(w http.ResponseWriter, r *http.Request, version, ref string) {
+	if g.Ledger == nil {
+		g.pass(w, r)
+		return
+	}
 	top, raw, err := readObject(r)
 	if err != nil {
 		fail(w, err)

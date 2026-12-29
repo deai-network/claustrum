@@ -3,7 +3,11 @@
 //
 // Every command prints exactly one line of JSON on standard output. Exit 0 goes
 // with {"ok":true,...}, exit 1 with {"ok":false,"error":"<code>","text":"..."},
-// exit 2 with the same shape for wrong usage (code "usage").
+// exit 2 with the same shape for wrong usage (code "usage"), and exit 3 too for
+// a "list" that can't ask Docker.
+//
+// A gate either has a budget for the task's memory, or with --count-only it has
+// none: it labels what the task makes and refuses nothing for memory.
 //
 // "serve" is the running gate; only "start" runs it (see serveArgs).
 package main
@@ -25,6 +29,7 @@ var version = "dev"
 const (
 	exitFailed = 1
 	exitUsage  = 2
+	exitUnseen = 3 // "list": Docker can't be asked
 )
 
 // What the commands call; tests replace them.
@@ -33,8 +38,10 @@ var commands = struct {
 	serve     func(StartOptions) error
 	status    func(dir string, since int) (any, error)
 	setBudget func(dir string, mb int, keepUse bool) (any, error)
+	stop      func(record string) (any, error)
+	list      func(record string) (any, error)
 	end       func(record string, grace, limit time.Duration) (any, error)
-}{Start, Serve, Status, SetBudget, End}
+}{Start, Serve, Status, SetBudget, Stop, List, End}
 
 // Failure is an error with a code of its own and, if need be, more fields for
 // the answer line (set-budget: "containersMb"). A *Refusal is answered by its
@@ -42,9 +49,13 @@ var commands = struct {
 type Failure struct {
 	Code, Text string
 	Extra      map[string]any
+	Exit       int // 0: exitFailed
 }
 
 func (f *Failure) Error() string { return f.Text }
+
+// noBudget is the code of a set-budget sent to a gate that only counts.
+const noBudget = "no-budget"
 
 // The values of the commands' answers. Lists must not be nil: they are written
 // as [] and not as null.
@@ -57,8 +68,8 @@ type StartAnswer struct {
 }
 
 type StatusAnswer struct {
-	BudgetMB   int             `json:"budgetMb"`
-	AgentMB    int             `json:"agentMb"`
+	BudgetMB   *int            `json:"budgetMb"` // nil: the gate only counts
+	AgentMB    *int            `json:"agentMb"`
 	Containers []ContainerLine `json:"containers"`
 	Notices    []Note          `json:"notices"`
 }
@@ -71,6 +82,29 @@ type ContainerLine struct {
 
 type SetBudgetAnswer struct {
 	AgentMB int `json:"agentMb"`
+}
+
+// StopAnswer names the image builder that "stop" removed, and what of it is left.
+type StopAnswer struct {
+	Ended []string `json:"ended"`
+	Left  []string `json:"left"`
+}
+
+type ListAnswer struct {
+	Containers []ListedContainer `json:"containers"`
+}
+
+// ListedContainer is one of the task's containers. StartedAt is null for one
+// that never started, MemoryMB (what it uses now) for one that doesn't run or
+// whose use can't be told, LimitMB for one without a limit.
+type ListedContainer struct {
+	ID        string  `json:"id"`
+	Name      string  `json:"name"`
+	Image     string  `json:"image"`
+	State     string  `json:"state"`
+	StartedAt *string `json:"startedAt"`
+	MemoryMB  *int    `json:"memoryMb"`
+	LimitMB   *int    `json:"limitMb"`
 }
 
 type EndAnswer struct {
@@ -115,8 +149,13 @@ func answerLine(v any, err error) []byte {
 // serveArgs are the words with which "start" runs "serve", after the program.
 func serveArgs(o StartOptions) []string {
 	a := []string{"serve", "--record", o.Record, "--dir", o.Dir, "--label", o.Label,
-		"--upstream", o.Upstream, "--budget-mb", strconv.Itoa(o.BudgetMB), "--builds", o.Builds,
-		"--limit-cmd", o.LimitCmd, "--usage-cmd", o.UsageCmd}
+		"--upstream", o.Upstream}
+	if o.CountOnly {
+		a = append(a, "--count-only")
+	} else {
+		a = append(a, "--budget-mb", strconv.Itoa(o.BudgetMB), "--builds", o.Builds,
+			"--limit-cmd", o.LimitCmd, "--usage-cmd", o.UsageCmd)
+	}
 	if o.Keep {
 		a = append(a, "--keep")
 	}
@@ -147,6 +186,10 @@ func run(argv []string, out io.Writer) int {
 	}
 	out.Write(answerLine(v, err))
 	if err != nil {
+		var f *Failure
+		if errors.As(err, &f) && f.Exit != 0 {
+			return f.Exit
+		}
 		return exitFailed
 	}
 	return 0
@@ -155,7 +198,7 @@ func run(argv []string, out io.Writer) int {
 // command parses the words and runs what they name.
 func command(argv []string) (any, error) {
 	if len(argv) == 0 {
-		return nil, usageError("no command: start, status, set-budget, end or --version")
+		return nil, usageError("no command: start, status, set-budget, stop, list, end or --version")
 	}
 	name := argv[0]
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
@@ -191,13 +234,24 @@ func command(argv []string) (any, error) {
 		fs.StringVar(&o.UsageCmd, "usage-cmd", "", "")
 		fs.BoolVar(&o.Keep, "keep", false, "")
 		fs.DurationVar(&o.IdleEvery, "idle-every", 0, "") // for tests
-		if err := parse("record", "dir", "label", "upstream", "budget-mb", "builds", "limit-cmd", "usage-cmd"); err != nil {
+		fs.BoolVar(&o.CountOnly, "count-only", false, "")
+		if err := parse("record", "dir", "label", "upstream"); err != nil {
 			return nil, err
 		}
-		if o.BudgetMB <= 0 {
+		given := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { given[f.Name] = f.Value.String() != "" })
+		for _, b := range []string{"budget-mb", "builds", "limit-cmd", "usage-cmd"} {
+			switch {
+			case o.CountOnly && wasSet(fs, b):
+				return nil, usageError(name + ": --" + b + " does not go with --count-only")
+			case !o.CountOnly && !given[b]:
+				return nil, usageError(name + ": --" + b + " is needed")
+			}
+		}
+		if !o.CountOnly && o.BudgetMB <= 0 {
 			return nil, usageError(name + ": --budget-mb must be above 0")
 		}
-		if o.Builds != "refuse" && o.Builds != "count-not" {
+		if !o.CountOnly && o.Builds != "refuse" && o.Builds != "count-not" {
 			return nil, usageError(name + ": --builds is refuse or count-not")
 		}
 		if name == "serve" {
@@ -225,6 +279,15 @@ func command(argv []string) (any, error) {
 			return nil, usageError("set-budget: --budget-mb must be above 0")
 		}
 		return commands.setBudget(*dir, *mb, *keepUse)
+	case "stop", "list":
+		record := fs.String("record", "", "")
+		if err := parse("record"); err != nil {
+			return nil, err
+		}
+		if name == "stop" {
+			return commands.stop(*record)
+		}
+		return commands.list(*record)
 	case "end":
 		record := fs.String("record", "", "")
 		grace := fs.Int("grace-s", 0, "")
@@ -237,5 +300,11 @@ func command(argv []string) (any, error) {
 		}
 		return commands.end(*record, time.Duration(*grace)*time.Second, time.Duration(*limit)*time.Second)
 	}
-	return nil, usageError("unknown command " + strconv.Quote(name) + ": start, status, set-budget, end or --version")
+	return nil, usageError("unknown command " + strconv.Quote(name) + ": start, status, set-budget, stop, list, end or --version")
+}
+
+// wasSet says whether the flag was among the words, with whatever value.
+func wasSet(fs *flag.FlagSet, name string) (set bool) {
+	fs.Visit(func(f *flag.Flag) { set = set || f.Name == name })
+	return set
 }

@@ -159,7 +159,7 @@ func builderGate(t *testing.T) (*fakeDocker, *Gate, string) {
 	f := newFakeDocker(t)
 	id := f.add(ofTask(vContainer, 256))
 	g := newGate(f, &fakeLimiter{use: 100, agent: 4096}, 4096)
-	if _, err := g.count(context.Background()); err != nil {
+	if _, err := g.count(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
 	return f, g, id
@@ -234,7 +234,7 @@ func TestOnlyTheTasksOwnBuilderIsStoppedWhenIdle(t *testing.T) {
 	other.Labels = map[string]string{"optio.task": "w"}
 	f.add(other)
 	g := newGate(f, &fakeLimiter{use: 100, agent: 4096}, 4096)
-	if _, err := g.count(context.Background()); err != nil {
+	if _, err := g.count(context.Background(), false); err != nil {
 		t.Fatal(err)
 	}
 	var idle idleLooks
