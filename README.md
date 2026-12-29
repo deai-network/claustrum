@@ -278,6 +278,34 @@ needs no rights of its own. Everything else passes unchanged. A program that can
 reach Docker's real socket, or a container that is handed a folder with it, is not
 held by the gate. `make gate` builds it.
 
+`start --count-only` gives a gate without a budget: it labels what the task makes,
+sets no limit and leaves builds to Docker.
+
+#### A task whose programs see other paths
+
+Where the task's programs live in a closed view of the machine, a path may mean
+another folder for them than for Docker, or nothing at all. `start` and `serve`
+are then told what the view shows, with or without a budget:
+
+- `--map VIEW=HOST` (repeatable): what the task sees below `VIEW` lies below `HOST`;
+- `--same PATH` (repeatable): `PATH` is the same folder for both.
+
+All of them absolute paths without `.`, `..` or doubled slashes. With either one,
+every folder that is to be mounted (a bind, a mount of type `bind`, the `device`
+of a local volume that binds) is resolved as the task sees it, links included,
+and Docker gets the path outside. What doesn't end in a `--map` or a `--same` is
+refused with a reason; Docker's own socket is still replaced by the gate's. Named
+volumes, images, tmpfs and devices pass. The record holds the options, so a gate
+started again with `--keep` and without them judges as before. This guards
+against mistakes and is no lock: a link can change between the gate's look and
+Docker's mount.
+
+`--buildx-keep-dir` is for a caller that has mounted the builder's folder
+(`D-buildx`, beside the gate's folder `D`) elsewhere. It has to be there already,
+a folder of this account and no link, or `start` fails with `dir-refused`. Where
+the gate would remove it or make it anew (`start` without `--keep`, `stop`,
+`end`), it is emptied and stays.
+
 ## Build
 
     make build      # static binary for the host

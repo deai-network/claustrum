@@ -48,6 +48,8 @@ shares no code with the sandbox, and the sandbox's scope above doesn't change by
 - Docker's answer decides, never an event's name: after each event the container is
   looked at.
 - Every command prints one line of JSON (`main.go`); callers go by the codes.
+- With `--map` or `--same` no path reaches Docker to be mounted that wasn't resolved
+  as the task sees it (`paths.go`). Without them nothing about paths changes.
 - Tests run against a fake Docker (`fake_test.go`), never a real one.
 
 ## License
