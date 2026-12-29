@@ -35,7 +35,7 @@ func TestStopLeavesTheContainersAndRemovesTheBuilder(t *testing.T) {
 		e.mustStart()
 		e.f.add(ofTask("db", 1024))
 		e.f.add(ofTask("web", 512))
-		e.f.add(ofTask(vContainer, 256))
+		e.f.add(theBuilder(256))
 		e.f.addVolume(vVolume)
 		e.f.addVolume("data")
 		nc := e.f.client()
@@ -121,7 +121,7 @@ func TestListNamesAllButTheBuilderWithNoGate(t *testing.T) {
 	db.Image, db.StartedAt, db.Used, db.Cache = "postgres:17", started, 300<<20+1, 100<<20
 	id := e.f.add(db)
 	stopped := e.f.add(fakeContainer{Name: "made", Status: "created", Image: "x", Labels: map[string]string{"optio.task": "v"}})
-	e.f.add(ofTask(vContainer, 256))
+	e.f.add(theBuilder(256))
 	e.f.add(fakeContainer{Name: "other", Status: "running"})
 	var out bytes.Buffer
 	if code := run([]string{"list", "--record", e.o.Record}, &out); code != 0 {
@@ -158,7 +158,7 @@ func TestListExits3WhenDockerCantBeAsked(t *testing.T) {
 // What lies on an earlier run's Docker is the task's too.
 func TestListAndStopSeeTheEarlierSocket(t *testing.T) {
 	e, before := moved(t)
-	before.add(ofTask(vContainer, 256))
+	before.add(theBuilder(256))
 	e.o.Keep = true
 	e.mustStart()
 	e.f.add(ofTask("web", 512))

@@ -20,6 +20,10 @@ import (
 // taskLabel marks what was made through a gate; its value names the task.
 const taskLabel = "optio.task"
 
+// builderLabel is put beside it on the image builder that a gate with a budget
+// lets buildx make; no other container can be given it through a gate.
+const builderLabel = "optio.builder"
+
 // Container is what an inspect says. ID is always the full one: requests carry
 // names and short ids, the ledger's key is this.
 type Container struct {
@@ -29,6 +33,7 @@ type Container struct {
 	AutoRemove              bool
 	NeverStarted            bool
 	ExecIDs                 []string // the execs that run in it
+	Sources                 []string // what its binds and mounts name
 	StartedAt               time.Time
 }
 
@@ -39,7 +44,8 @@ type Docker interface {
 	Of(ctx context.Context, label string) ([]Container, error)        // all states, each inspected
 	UsedMB(ctx context.Context, id string) (int, error)               // what a running one uses
 	Stop(ctx context.Context, id string, grace time.Duration) error
-	Remove(ctx context.Context, id string) error // force, volumes stay
+	Remove(ctx context.Context, id string) error                  // force, volumes stay
+	Networks(ctx context.Context, label string) ([]string, error) // their ids
 	RemoveNetworks(ctx context.Context, label string) error
 	RemoveVolume(ctx context.Context, name string) error // not there: no error
 	// Events gives the events of the task's containers from the time it returns;
@@ -147,6 +153,8 @@ func (d docker) Inspect(ctx context.Context, idOrName string) (*Container, error
 		HostConfig struct {
 			Memory, MemoryReservation int64
 			AutoRemove                bool
+			Binds                     []string
+			Mounts                    []struct{ Source string }
 		}
 	}
 	err := d.read(ctx, "GET", "/containers/"+idOrName+"/json", nil, &in)
@@ -159,7 +167,15 @@ func (d docker) Inspect(ctx context.Context, idOrName string) (*Container, error
 	if in.ID == "" {
 		return nil, errors.New("docker: an inspect without an id")
 	}
-	return &Container{ID: in.ID, Name: strings.TrimPrefix(in.Name, "/"), Status: in.State.Status, Image: in.Config.Image,
+	var sources []string
+	for _, b := range in.HostConfig.Binds {
+		source, _, _ := strings.Cut(b, ":")
+		sources = append(sources, source)
+	}
+	for _, m := range in.HostConfig.Mounts {
+		sources = append(sources, m.Source)
+	}
+	return &Container{Sources: sources, ID: in.ID, Name: strings.TrimPrefix(in.Name, "/"), Status: in.State.Status, Image: in.Config.Image,
 		Labels: in.Config.Labels, MemoryMB: megabytes(in.HostConfig.Memory),
 		ReservationMB: megabytes(in.HostConfig.MemoryReservation), AutoRemove: in.HostConfig.AutoRemove,
 		NeverStarted: in.State.StartedAt.IsZero(), ExecIDs: in.ExecIDs, StartedAt: in.State.StartedAt}, nil
@@ -242,15 +258,26 @@ func (d docker) RemoveVolume(ctx context.Context, name string) error {
 	return err
 }
 
-// RemoveNetworks tries every one and says what stayed.
-func (d docker) RemoveNetworks(ctx context.Context, label string) error {
+func (d docker) Networks(ctx context.Context, label string) (ids []string, err error) {
 	var list []struct{ ID string }
 	if err := d.read(ctx, "GET", "/networks", labelFilter(label, nil), &list); err != nil {
+		return nil, err
+	}
+	for _, n := range list {
+		ids = append(ids, n.ID)
+	}
+	return ids, nil
+}
+
+// RemoveNetworks tries every one and says what stayed.
+func (d docker) RemoveNetworks(ctx context.Context, label string) error {
+	ids, err := d.Networks(ctx, label)
+	if err != nil {
 		return err
 	}
 	var errs []error
-	for _, n := range list {
-		if err := d.read(ctx, "DELETE", "/networks/"+n.ID, nil, nil); err != nil && !is(err, http.StatusNotFound) {
+	for _, id := range ids {
+		if err := d.read(ctx, "DELETE", "/networks/"+id, nil, nil); err != nil && !is(err, http.StatusNotFound) {
 			errs = append(errs, err)
 		}
 	}

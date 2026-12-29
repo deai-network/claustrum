@@ -168,7 +168,7 @@ func (g *Gate) connect(ctx context.Context, ready func() error) (<-chan Event, e
 }
 
 // count tells the ledger what runs now; it answers what doesn't fit. With
-// takeOver nothing may be left out: see Ledger.TakeOver.
+// takeOver nothing is left out: all is counted, or it fails (Ledger.TakeOver).
 func (g *Gate) count(ctx context.Context, takeOver bool) ([]Held, error) {
 	g.looking.Lock()
 	defer g.looking.Unlock()
@@ -186,9 +186,7 @@ func (g *Gate) count(ctx context.Context, takeOver bool) ([]Held, error) {
 		}
 	}
 	if takeOver {
-		if err := g.Ledger.TakeOver(now); err != nil {
-			return nil, err
-		}
+		return nil, g.Ledger.TakeOver(now)
 	}
 	return g.Ledger.Recount(turn, now), nil
 }

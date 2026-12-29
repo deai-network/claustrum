@@ -188,6 +188,11 @@ func (g *Gate) label(o object) error {
 		return err
 	}
 	labels[taskLabel] = encode(g.Label)
+	for name := range labels {
+		if name == builderLabel {
+			delete(labels, name)
+		}
+	}
 	o.set("Labels", labels)
 	return nil
 }
@@ -258,6 +263,15 @@ func (g *Gate) judgeCreate(r *http.Request) ([]byte, error) {
 	top.set("HostConfig", host)
 	if err := g.label(top); err != nil {
 		return nil, err
+	}
+	// buildx names the container in the request's query
+	if r.URL.Query().Get("name") == builderContainer(g.Label) {
+		labels, err := top.labels()
+		if err != nil {
+			return nil, err
+		}
+		labels[builderLabel] = encode(g.Label)
+		top.set("Labels", labels)
 	}
 	return encode(top), nil
 }
@@ -407,6 +421,10 @@ func (g *Gate) claimed(w http.ResponseWriter, r *http.Request, body []byte, c *C
 }
 
 // POST /containers/{id}/start, /restart, /unpause
+//
+// A gate that only counts starts any container, one that the task did not make
+// too, since one made before the gate or by the user would otherwise no longer
+// start; such a one is in no list of the task.
 func (g *Gate) start(w http.ResponseWriter, r *http.Request, version, ref, verb string) {
 	// Docker before API 1.24 takes new host settings from the body of a start.
 	// The longest that says nothing is "null\r\n"; none of it is passed on.

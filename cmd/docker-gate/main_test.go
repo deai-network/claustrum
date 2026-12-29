@@ -136,7 +136,7 @@ func TestTheAnswerIsOneLine(t *testing.T) {
 			Notices: []Note{{N: 3, Kind: "container-oom", Name: "db", MB: 1024}}}, nil, 0,
 			`{"ok":true,"budgetMb":8192,"agentMb":7168,"containers":[{"name":"db","mb":1024,"state":"running"}],"notices":[{"n":3,"kind":"container-oom","name":"db","mb":1024}]}`},
 		{EndAnswer{Ended: []string{"a"}, Left: []string{}}, nil, 0, `{"ok":true,"ended":["a"],"left":[]}`},
-		{StartAnswer{Socket: "D/a/d", Ended: []string{}}, nil, 0, `{"ok":true,"socket":"D/a/d","ended":[]}`},
+		{StartAnswer{Socket: "D/a/d", Ended: []string{}, Remount: []string{}}, nil, 0, `{"ok":true,"socket":"D/a/d","ended":[],"remount":[]}`},
 		{nil, &Failure{Code: "held", Text: "two\nlines", Extra: map[string]any{"containersMb": 1024}}, 1,
 			`{"ok":false,"error":"held","text":"two\nlines","containersMb":1024}`},
 		{nil, &Refusal{Code: "limit-failed", Text: "no"}, 1, `{"ok":false,"error":"limit-failed","text":"no"}`},

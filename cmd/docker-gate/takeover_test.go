@@ -82,7 +82,7 @@ func TestStartRemovesALeftBuilderAndNothingElse(t *testing.T) {
 			}
 			e.o.Keep = keep
 			e.f.add(ofTask("db", 1024))
-			e.f.add(ofTask(vContainer, 512))
+			e.f.add(theBuilder(512))
 			e.f.addVolume(vVolume)
 			m := e.mustStart()
 			want := []string{vContainer}

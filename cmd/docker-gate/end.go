@@ -36,6 +36,13 @@ func End(record string, grace, limit time.Duration) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	// part of the limit at most goes into waiting for a start
+	defer lockRecord(record, limit/3)()
+	if r, err = readRecord(record); errors.Is(err, fs.ErrNotExist) {
+		return EndAnswer{Ended: []string{}, Left: []string{}}, nil
+	} else if err != nil {
+		return nil, err
+	}
 	// The answer has to be out before the limit is over.
 	ctx, cancel := context.WithDeadline(context.Background(), begin.Add(limit-limit/10))
 	defer cancel()
@@ -90,6 +97,7 @@ func End(record string, grace, limit time.Duration) (any, error) {
 		if err := os.Remove(record); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
+		os.Remove(lockPath(record))
 	}
 	return EndAnswer{Ended: ended, Left: remaining}, nil
 }

@@ -62,6 +62,9 @@ const noBudget = "no-budget"
 type StartAnswer struct {
 	Socket string   `json:"socket"`
 	Ended  []string `json:"ended"`
+	// running containers of the task that have the socket mounted and see the
+	// old one until they are restarted
+	Remount []string `json:"remount"`
 	// the task's image builder and buildx's folder for it; without one, neither
 	Builder      string `json:"builder,omitempty"`
 	BuildxConfig string `json:"buildxConfig,omitempty"`

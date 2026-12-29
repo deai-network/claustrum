@@ -93,13 +93,14 @@ func Start(o StartOptions) (any, error) {
 		}
 		*p = abs
 	}
+	defer lockRecord(o.Record, lockWait)()
 	program, err := os.Executable()
 	if err != nil {
 		return nil, err
 	}
 	earlier, earlierErr := readRecord(o.Record)
-	// An earlier run on another Docker: what it has there is ended before its
-	// record is replaced.
+	// An earlier run on another Docker: its record is kept beside R, for what
+	// it has there.
 	moved := earlierErr == nil && earlier.Upstream != o.Upstream
 	record := gateRecord{V: 1, Dir: o.Dir, Label: o.Label, Upstream: o.Upstream, Program: program}
 	if !moved {
@@ -149,9 +150,12 @@ func Start(o StartOptions) (any, error) {
 			return nil, err
 		}
 	}
+	// back on the Docker of an earlier run: R says it all again
+	os.Remove(earlierPath(o.Record, record))
 
 	docker := NewDocker(o.Upstream)
-	if _, err := docker.Of(ctx, o.Label); err != nil {
+	all, err := docker.Of(ctx, o.Label)
+	if err != nil {
 		return nil, &Failure{Code: "no-docker", Text: err.Error()}
 	}
 	if !o.Keep {
@@ -162,6 +166,7 @@ func Start(o StartOptions) (any, error) {
 		}
 	}
 	answer := StartAnswer{Socket: filepath.Join(o.Dir, agentSocket), Ended: ended}
+	answer.Remount = holdingSocket(all, answer.Socket)
 	// A gate that only counts gives the task no builder: Docker's own serves.
 	// Without B there is none either, and the gate starts all the same.
 	if o.CountOnly {
@@ -179,6 +184,22 @@ func Start(o StartOptions) (any, error) {
 		return nil, err
 	}
 	return answer, nil
+}
+
+// holdingSocket names those of the running containers that have the socket
+// itself mounted. A socket is made anew at every start, so until they are
+// restarted they hold the earlier one. One that mounts its folder sees the new.
+func holdingSocket(all []Container, socket string) []string {
+	names := []string{}
+	for _, c := range all {
+		if holdsShare(c.Status) && slices.ContainsFunc(c.Sources, func(s string) bool {
+			return filepath.Clean(s) == socket
+		}) {
+			names = append(names, c.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // makeDir makes D, or takes the one that is there if it is this user's.

@@ -22,7 +22,7 @@ func removeBuilder(ctx context.Context, d Docker, label string) (removed, left [
 	switch {
 	case err != nil:
 		return nil, []string{name}
-	case c != nil && c.Labels[taskLabel] == label:
+	case c != nil && isBuilder(*c, label):
 		if err := d.Remove(ctx, c.ID); err != nil {
 			return nil, []string{name}
 		}
@@ -40,16 +40,32 @@ func socketGone(socket string) bool {
 	return errors.Is(err, fs.ErrNotExist)
 }
 
-// removeEarlierBuilders does removeBuilder on every Docker of an earlier run.
-// The records stay: what else lies there is for "end".
+// nothingLeft says that Docker answers, and that it has no container and no
+// network of the task.
+func nothingLeft(ctx context.Context, d Docker, label string) bool {
+	all, err := d.Of(ctx, label)
+	if err != nil || len(all) > 0 {
+		return false
+	}
+	networks, err := d.Networks(ctx, label)
+	return err == nil && len(networks) == 0
+}
+
+// removeEarlierBuilders does removeBuilder on every Docker of an earlier run,
+// and drops the record of one with nothing left. The others stay: what lies
+// there is for "end".
 func removeEarlierBuilders(ctx context.Context, record string) (out earlierResult) {
 	for _, path := range earlierRecords(record) {
 		r, err := readRecord(path)
 		if err != nil || socketGone(r.Upstream) {
 			continue
 		}
-		removed, left := removeBuilder(ctx, NewDocker(r.Upstream), r.Label)
+		d := NewDocker(r.Upstream)
+		removed, left := removeBuilder(ctx, d, r.Label)
 		out.ended = append(out.ended, removed...)
+		if len(left) == 0 && nothingLeft(ctx, d, r.Label) {
+			os.Remove(path)
+		}
 		for _, l := range left {
 			out.left = append(out.left, l+" at "+r.Upstream)
 			out.failures = append(out.failures, "could not remove "+l+" at "+r.Upstream)
@@ -69,6 +85,13 @@ func Stop(record string) (any, error) {
 		return StopAnswer{Ended: []string{}, Left: []string{}}, nil
 	}
 	if err != nil {
+		return nil, err
+	}
+	defer lockRecord(record, lockWait)()
+	// what held the lock may have changed it
+	if r, err = readRecord(record); errors.Is(err, fs.ErrNotExist) {
+		return StopAnswer{Ended: []string{}, Left: []string{}}, nil
+	} else if err != nil {
 		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), clearWait)
@@ -114,13 +137,20 @@ func List(record string) (any, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), listWait)
 	defer cancel()
+	// two records may lead to one Docker
+	seen := map[string]bool{}
 	for _, one := range records {
 		here, err := listed(ctx, NewDocker(one.Upstream), one.Label)
 		if err != nil {
 			return nil, &Failure{Code: "no-docker", Exit: exitUnseen,
 				Text: "Docker does not say which containers there are: " + err.Error()}
 		}
-		a.Containers = append(a.Containers, here...)
+		for _, c := range here {
+			if !seen[c.ID] {
+				seen[c.ID] = true
+				a.Containers = append(a.Containers, c)
+			}
+		}
 	}
 	slices.SortFunc(a.Containers, func(x, y ListedContainer) int {
 		return cmp.Or(cmp.Compare(x.Name, y.Name), cmp.Compare(x.ID, y.ID))
@@ -136,7 +166,7 @@ func listed(ctx context.Context, d Docker, label string) ([]ListedContainer, err
 	}
 	out := []ListedContainer{}
 	for _, c := range all {
-		if c.Name == builderContainer(label) {
+		if isBuilder(c, label) {
 			continue
 		}
 		l := ListedContainer{ID: c.ID, Name: c.Name, Image: c.Image, State: c.Status}

@@ -15,6 +15,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -29,6 +30,14 @@ func builderContainer(label string) string { return "buildx_buildkit_" + builder
 
 // builderVolume holds its cache. It has no label.
 func builderVolume(label string) string { return builderContainer(label) + "_state" }
+
+// isBuilder says whether c is the image builder of this task's gate, which a
+// name alone doesn't make it: it has the label that a gate put on it, or, made
+// before there was one, the volume of the builder's cache.
+func isBuilder(c Container, label string) bool {
+	return c.Name == builderContainer(label) && c.Labels[taskLabel] == label &&
+		(c.Labels[builderLabel] == label || slices.Contains(c.Sources, builderVolume(label)))
+}
 
 // buildxDir is B, the folder of buildx's settings for this task.
 func buildxDir(dir string) string { return dir + "-buildx" }

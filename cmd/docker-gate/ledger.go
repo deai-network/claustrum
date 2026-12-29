@@ -401,15 +401,29 @@ const (
 	useUnknown     = "use-unknown"
 )
 
-// TakeOver says whether all of now can be counted as it runs, with the test of
-// every share: nothing is changed. The error is a *Failure: "containers-hold"
-// with the names of those in the way, or "use-unknown".
+// TakeOver counts all of now as it runs and sets the agent's limit, or changes
+// nothing: the test and the taking are one act under the lock, with one reading
+// of the use. It is for a gate's start, when nothing is held yet. The error is a
+// *Failure: "containers-hold" with the names of those in the way, or
+// "use-unknown". A limit that can't be set is the limiter's to note.
 func (l *Ledger) TakeOver(now []Held) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if err := l.fitsAll(now); err != nil {
+		return err
+	}
+	for _, h := range now {
+		l.entry(h).committed = h.MB
+	}
+	l.apply()
+	return nil
+}
+
+// fitsAll is the test of TakeOver. l.mu is held.
+func (l *Ledger) fitsAll(now []Held) error {
 	if len(now) == 0 {
 		return nil
 	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
 	sum := 0
 	var all, unlimited []string
 	for _, h := range now {
