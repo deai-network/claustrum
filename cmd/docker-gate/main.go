@@ -9,6 +9,9 @@
 // A gate either has a budget for the task's memory, or with --count-only it has
 // none: it labels what the task makes and refuses nothing for memory.
 //
+// With --map or --same the agent sees other paths than Docker, and what is to be
+// mounted is resolved as the agent sees it (paths.go).
+//
 // "serve" is the running gate; only "start" runs it (see serveArgs).
 package main
 
@@ -19,7 +22,9 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -162,6 +167,15 @@ func serveArgs(o StartOptions) []string {
 	if o.Keep {
 		a = append(a, "--keep")
 	}
+	for _, m := range o.Maps {
+		a = append(a, "--map", m.View+"="+m.Host)
+	}
+	for _, s := range o.Same {
+		a = append(a, "--same", s)
+	}
+	if o.BuildxKeepDir {
+		a = append(a, "--buildx-keep-dir")
+	}
 	if o.IdleEvery > 0 {
 		a = append(a, "--idle-every", o.IdleEvery.String())
 	}
@@ -238,6 +252,22 @@ func command(argv []string) (any, error) {
 		fs.BoolVar(&o.Keep, "keep", false, "")
 		fs.DurationVar(&o.IdleEvery, "idle-every", 0, "") // for tests
 		fs.BoolVar(&o.CountOnly, "count-only", false, "")
+		fs.Func("map", "", func(v string) error {
+			view, host, ok := strings.Cut(v, "=")
+			if !ok || !cleanAbs(view) || !cleanAbs(host) {
+				return errors.New("VIEW=HOST, two absolute paths in their plain form")
+			}
+			o.Maps = append(o.Maps, Mapping{view, host})
+			return nil
+		})
+		fs.Func("same", "", func(v string) error {
+			if !cleanAbs(v) {
+				return errors.New("an absolute path in its plain form")
+			}
+			o.Same = append(o.Same, v)
+			return nil
+		})
+		fs.BoolVar(&o.BuildxKeepDir, "buildx-keep-dir", false, "")
 		if err := parse("record", "dir", "label", "upstream"); err != nil {
 			return nil, err
 		}
@@ -305,6 +335,8 @@ func command(argv []string) (any, error) {
 	}
 	return nil, usageError("unknown command " + strconv.Quote(name) + ": start, status, set-budget, stop, list, end or --version")
 }
+
+func cleanAbs(p string) bool { return filepath.IsAbs(p) && filepath.Clean(p) == p }
 
 // wasSet says whether the flag was among the words, with whatever value.
 func wasSet(fs *flag.FlagSet, name string) (set bool) {

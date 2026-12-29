@@ -46,7 +46,10 @@ type StartOptions struct {
 	Keep bool
 	// IdleEvery is how often the builder is looked at; 0: idleLookEvery. For
 	// tests only.
-	IdleEvery time.Duration
+	IdleEvery     time.Duration
+	Maps          []Mapping
+	Same          []string
+	BuildxKeepDir bool
 }
 
 // What lies in D.
@@ -69,6 +72,10 @@ type gateRecord struct {
 	Label    string `json:"label"`
 	Upstream string `json:"upstream"`
 	Program  string `json:"program"` // path of the binary
+	// what a gate started again by the record, "stop" and "end" need; absent
+	// without the options
+	View          *View `json:"view,omitempty"`
+	BuildxKeepDir bool  `json:"buildxKeepDir,omitempty"`
 }
 
 const (
@@ -102,7 +109,20 @@ func Start(o StartOptions) (any, error) {
 	// An earlier run on another Docker: its record is kept beside R, for what
 	// it has there.
 	moved := earlierErr == nil && earlier.Upstream != o.Upstream
-	record := gateRecord{V: 1, Dir: o.Dir, Label: o.Label, Upstream: o.Upstream, Program: program}
+	// A gate started again while its task runs judges as the one before.
+	if o.Keep && earlierErr == nil {
+		if o.view() == nil && earlier.View != nil {
+			o.Maps, o.Same = earlier.View.Maps, earlier.View.Same
+		}
+		o.BuildxKeepDir = o.BuildxKeepDir || earlier.BuildxKeepDir
+	}
+	if o.BuildxKeepDir {
+		if err := checkDir(buildxDir(o.Dir)); err != nil {
+			return nil, &Failure{Code: "dir-refused", Text: "the builder's folder can't be kept: " + err.Error()}
+		}
+	}
+	record := gateRecord{V: 1, Dir: o.Dir, Label: o.Label, Upstream: o.Upstream, Program: program,
+		View: o.view(), BuildxKeepDir: o.BuildxKeepDir}
 	if !moved {
 		if err := writeRecord(o.Record, record); err != nil {
 			return nil, err
@@ -121,7 +141,7 @@ func Start(o StartOptions) (any, error) {
 		endGate(ctx, earlier.Dir)
 		removeDir(earlier.Dir)
 		if !o.Keep {
-			removeBuildxDir(earlier.Dir)
+			clearBuildxDir(earlier.Dir, earlier.BuildxKeepDir)
 		}
 	}
 	endGate(ctx, o.Dir)
@@ -171,11 +191,11 @@ func Start(o StartOptions) (any, error) {
 	// Without B there is none either, and the gate starts all the same.
 	if o.CountOnly {
 		if !o.Keep {
-			if err := removeBuildxDir(o.Dir); err != nil {
+			if err := clearBuildxDir(o.Dir, o.BuildxKeepDir); err != nil {
 				noteInLog(o.Dir, "could not remove the builder's folder: "+err.Error())
 			}
 		}
-	} else if err := makeBuildxDir(o.Dir, o.Keep); err != nil {
+	} else if err := makeBuildxDir(o.Dir, o.Keep, o.BuildxKeepDir); err != nil {
 		noteInLog(o.Dir, "no folder for the image builder: "+err.Error())
 	} else {
 		answer.Builder, answer.BuildxConfig = builderName(o.Label), buildxDir(o.Dir)
@@ -184,6 +204,14 @@ func Start(o StartOptions) (any, error) {
 		return nil, err
 	}
 	return answer, nil
+}
+
+// view is nil where no path is to be judged.
+func (o StartOptions) view() *View {
+	if len(o.Maps) == 0 && len(o.Same) == 0 {
+		return nil
+	}
+	return &View{Maps: o.Maps, Same: o.Same}
 }
 
 // holdingSocket names those of the running containers that have the socket
@@ -335,7 +363,7 @@ func Serve(o StartOptions) error {
 
 	notes := &Notes{}
 	agent := filepath.Join(o.Dir, agentSocket)
-	g := &Gate{Docker: NewDocker(o.Upstream), Label: o.Label, Upstream: o.Upstream, Own: agent, Builds: o.Builds, Notes: notes}
+	g := &Gate{Docker: NewDocker(o.Upstream), Label: o.Label, Upstream: o.Upstream, Own: agent, Builds: o.Builds, Notes: notes, View: o.view()}
 	if !o.CountOnly {
 		g.Ledger = NewLedger(o.BudgetMB, NewLimiter(o.LimitCmd, o.UsageCmd, notes))
 		g.Ledger.builder = builderContainer(o.Label)

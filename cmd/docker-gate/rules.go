@@ -1,5 +1,8 @@
 // rules.go: what is changed and what is refused.
 //
+// Where the gate has a view of the machine (paths.go), the paths that Docker is
+// to mount are resolved in it too.
+//
 // Docker reads field names without regard to case, and of two such fields it
 // takes the later one, or merges them. So an object that is judged must not have
 // two names that are equal under that rule, and every field that is read is
@@ -15,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -257,7 +261,7 @@ func (g *Gate) judgeCreate(r *http.Request) ([]byte, error) {
 	}
 	host.set("Memory", memory)
 	host.set("MemorySwap", memory)
-	if err := g.ownSocket(host); err != nil {
+	if err := g.mounts(top, host); err != nil {
 		return nil, err
 	}
 	top.set("HostConfig", host)
@@ -285,7 +289,7 @@ func (g *Gate) judgeCounted(r *http.Request) ([]byte, error) {
 	}
 	host, err := top.child("HostConfig")
 	if err == nil {
-		err = g.ownSocket(host)
+		err = g.mounts(top, host)
 	}
 	if err == nil {
 		if len(host) > 0 {
@@ -299,8 +303,85 @@ func (g *Gate) judgeCounted(r *http.Request) ([]byte, error) {
 	return encode(top), nil
 }
 
-// ownSocket puts the gate's socket where a bind or mount names Docker's real one.
-func (g *Gate) ownSocket(host object) error {
+// mounts judges what a create names to be mounted. Older Docker takes the host's
+// settings from the top of the body where it has no HostConfig, so with a view
+// that is judged too.
+func (g *Gate) mounts(top, host object) error {
+	if err := g.sources(host); err != nil {
+		return err
+	}
+	if g.View == nil {
+		return nil
+	}
+	return g.sources(top)
+}
+
+// into has judge look at the object under name, if there is one.
+func (o object) into(name string, judge func(object) error) error {
+	v := o.take(name)
+	if v == nil {
+		return nil
+	}
+	child, err := parseObject(v)
+	if err == nil {
+		err = judge(child)
+	}
+	if err != nil {
+		return err
+	}
+	o.set(name, child)
+	return nil
+}
+
+// text is the field under name, which stays; "" without one.
+func (o object) text(name string) (string, error) {
+	v := o.take(name)
+	if v == nil {
+		return "", nil
+	}
+	var s string
+	if json.Unmarshal(v, &s) != nil {
+		return "", unreadable(name + " is no text")
+	}
+	o.set(name, s)
+	return s, nil
+}
+
+// device resolves the folder that a volume of Docker's own driver binds, the
+// only one of its kinds that takes a path of the machine. The names of the
+// options are read as they are, as the driver reads them.
+func (g *Gate) device(o object, driverField, optionsField string) error {
+	driver, err := o.text(driverField)
+	if err != nil || driver != "" && driver != "local" {
+		return err
+	}
+	v := o.take(optionsField)
+	if v == nil {
+		return nil
+	}
+	var options map[string]string
+	if json.Unmarshal(v, &options) != nil {
+		return unreadable(optionsField + " is no object of texts")
+	}
+	binds := slices.ContainsFunc(strings.Split(options["o"], ","), func(word string) bool {
+		word = strings.TrimSpace(word)
+		return word == "bind" || word == "rbind"
+	})
+	if device := options["device"]; binds && device != "" {
+		if options["device"], err = g.View.Resolve(device); err != nil {
+			return err
+		}
+	}
+	o.set(optionsField, options)
+	return nil
+}
+
+// sources puts the gate's socket where a bind or mount names Docker's real one,
+// and with a view resolves every other absolute path that is to be mounted.
+// What names no path of the machine passes: a named volume, an image, a tmpfs,
+// a source that is not absolute (Docker takes it in Binds for a volume's name,
+// and refuses it for a mount of type bind).
+func (g *Gate) sources(host object) error {
 	real, realErr := os.Stat(g.Upstream)
 	isReal := func(source string) bool {
 		if realErr != nil || !filepath.IsAbs(source) {
@@ -316,8 +397,21 @@ func (g *Gate) ownSocket(host object) error {
 			return unreadable("Binds is no list of texts")
 		}
 		for i, b := range binds {
-			if source, rest, ok := strings.Cut(b, ":"); ok && isReal(source) {
+			source, rest, ok := strings.Cut(b, ":")
+			switch {
+			case !ok:
+			case isReal(source):
 				binds[i] = g.Own + ":" + rest
+			case g.View != nil && filepath.IsAbs(source):
+				outside, err := g.View.Resolve(source)
+				if err != nil {
+					return err
+				}
+				// Docker would take what follows a ":" for the target
+				if strings.Contains(outside, ":") {
+					return g.View.refusal(source)
+				}
+				binds[i] = outside + ":" + rest
 			}
 		}
 		host.set("Binds", binds)
@@ -337,10 +431,31 @@ func (g *Gate) ownSocket(host object) error {
 				if json.Unmarshal(s, &source) != nil {
 					return unreadable("a mount's Source is no text")
 				}
-				if isReal(source) {
+				kind := ""
+				if g.View != nil {
+					if kind, err = m.text("Type"); err != nil {
+						return err
+					}
+				}
+				switch {
+				case isReal(source):
 					source = g.Own
+				case g.View != nil && kind == "bind" && filepath.IsAbs(source):
+					if source, err = g.View.Resolve(source); err != nil {
+						return err
+					}
 				}
 				m.set("Source", source)
+			}
+			if g.View != nil {
+				err = m.into("VolumeOptions", func(volume object) error {
+					return volume.into("DriverConfig", func(driver object) error {
+						return g.device(driver, "Name", "Options")
+					})
+				})
+				if err != nil {
+					return err
+				}
 			}
 			list[i] = encode(m)
 		}
@@ -352,6 +467,9 @@ func (g *Gate) ownSocket(host object) error {
 // POST /networks/create, /volumes/create
 func (g *Gate) createLabelled(w http.ResponseWriter, r *http.Request) {
 	top, _, err := readObject(r)
+	if err == nil && g.View != nil && strings.HasSuffix(r.URL.Path, "/volumes/create") {
+		err = g.device(top, "Driver", "DriverOpts")
+	}
 	if err == nil {
 		err = g.label(top)
 	}

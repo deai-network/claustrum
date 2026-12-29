@@ -22,8 +22,8 @@ import (
 )
 
 // End ends "serve" first, stops (grace, all at once) and removes the task's
-// containers, removes its networks and the volume of its builder, then D, B and
-// R; all other volumes and the images stay. It
+// containers, removes its networks and the volume of its builder, then D, B (a kept one is
+// emptied and stays) and R; all other volumes and the images stay. It
 // works without a running "serve" or D. It answers an EndAnswer after limit at
 // the latest, with what is left; R stays then. When Docker can't even say what
 // there is, the error is "no-docker" and R stays.
@@ -88,7 +88,7 @@ func End(record string, grace, limit time.Duration) (any, error) {
 		remaining = []string{"networks of optio.task=" + r.Label}
 	}
 	remaining = append(remaining, old.left...)
-	if err := removeBuildxDir(r.Dir); err != nil {
+	if err := clearBuildxDir(r.Dir, r.BuildxKeepDir); err != nil {
 		remaining = append(remaining, buildxDir(r.Dir))
 		clean = false
 	}

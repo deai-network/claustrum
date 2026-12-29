@@ -43,14 +43,48 @@ func isBuilder(c Container, label string) bool {
 func buildxDir(dir string) string { return dir + "-buildx" }
 
 // makeBuildxDir makes B for a gate in dir, empty unless keep. It is checked as D
-// is.
-func makeBuildxDir(dir string, keep bool) error {
+// is. With mounted, B is there already and stays the folder it is.
+func makeBuildxDir(dir string, keep, mounted bool) error {
 	if !keep {
-		if err := removeBuildxDir(dir); err != nil {
+		if err := clearBuildxDir(dir, mounted); err != nil {
 			return err
 		}
 	}
 	return makeDir(buildxDir(dir))
+}
+
+// clearBuildxDir does away with what B holds. B goes too, unless it is mounted
+// elsewhere: a folder made anew under its name would not be seen there.
+func clearBuildxDir(dir string, mounted bool) error {
+	if !mounted {
+		return removeBuildxDir(dir)
+	}
+	b := buildxDir(dir)
+	if checkDir(b) != nil {
+		return nil
+	}
+	empty := func() error {
+		entries, err := os.ReadDir(b)
+		for _, e := range entries {
+			err = errors.Join(err, os.RemoveAll(filepath.Join(b, e.Name())))
+		}
+		return err
+	}
+	if empty() == nil {
+		return nil
+	}
+	openToOwner(b)
+	return empty()
+}
+
+// openToOwner opens the folders below b that were closed against their owner.
+func openToOwner(b string) {
+	filepath.WalkDir(b, func(path string, d fs.DirEntry, _ error) error {
+		if d != nil && d.IsDir() {
+			os.Chmod(path, 0o700)
+		}
+		return nil
+	})
 }
 
 // removeBuildxDir removes B with all in it; symlinks are not followed. What is
@@ -64,13 +98,7 @@ func removeBuildxDir(dir string) error {
 	if os.RemoveAll(b) == nil {
 		return nil
 	}
-	// a folder in it may have been closed against its owner
-	filepath.WalkDir(b, func(path string, d fs.DirEntry, _ error) error {
-		if d != nil && d.IsDir() {
-			os.Chmod(path, 0o700)
-		}
-		return nil
-	})
+	openToOwner(b) // a folder in it may have been closed against its owner
 	if err := os.RemoveAll(b); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}

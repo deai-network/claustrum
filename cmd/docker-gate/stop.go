@@ -75,7 +75,7 @@ func removeEarlierBuilders(ctx context.Context, record string) (out earlierResul
 }
 
 // Stop ends "serve" and removes the image builder, its volume and buildx's
-// folder for it. The task's containers, networks and other volumes stay, and so
+// folder for it (a kept one is emptied). The task's containers, networks and other volumes stay, and so
 // do D, the socket's name and R. It answers a StopAnswer; when Docker can't be
 // asked for the builder the error is "no-docker", with "serve" ended all the
 // same.
@@ -97,7 +97,7 @@ func Stop(record string) (any, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), clearWait)
 	defer cancel()
 	endGate(ctx, r.Dir)
-	folderErr := removeBuildxDir(r.Dir)
+	folderErr := clearBuildxDir(r.Dir, r.BuildxKeepDir)
 
 	d := NewDocker(r.Upstream)
 	if _, err := d.Inspect(ctx, builderContainer(r.Label)); err != nil {
