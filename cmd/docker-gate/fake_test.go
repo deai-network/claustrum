@@ -85,6 +85,7 @@ type fakeContainer struct {
 	RestartCount                    int
 	StartedAt                       time.Time // zero: never started
 	OOMKilled                       bool
+	Pid                             int
 	ExitCode                        int
 	Image                           string
 	Binds                           []string
@@ -760,7 +761,7 @@ func inspect(c *fakeContainer) map[string]any {
 	return map[string]any{"Id": c.ID, "Name": "/" + c.Name, "RestartCount": c.RestartCount, "HostConfig": h, "ExecIDs": c.ExecIDs,
 		"Config": map[string]any{"Labels": c.Labels, "Image": c.Image},
 		"State": map[string]any{"Status": c.Status, "Running": holding(c.Status), "Paused": c.Status == "paused",
-			"Restarting": c.Status == "restarting", "OOMKilled": c.OOMKilled, "ExitCode": c.ExitCode, "StartedAt": started}}
+			"Restarting": c.Status == "restarting", "OOMKilled": c.OOMKilled, "Pid": c.Pid, "ExitCode": c.ExitCode, "StartedAt": started}}
 }
 
 func (f *fakeDocker) containersRoute(w http.ResponseWriter, r *http.Request, parts []string, body []byte) {

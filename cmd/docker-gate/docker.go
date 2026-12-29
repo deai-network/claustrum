@@ -35,6 +35,7 @@ type Container struct {
 	ExecIDs                 []string // the execs that run in it
 	Sources                 []string // what its binds and mounts name
 	StartedAt               time.Time
+	Pid                     int // the first process, on the daemon's machine; 0: none runs
 }
 
 // Docker is the real Docker behind the gate. label is the value of the label
@@ -149,6 +150,7 @@ func (d docker) Inspect(ctx context.Context, idOrName string) (*Container, error
 		State struct {
 			Status    string
 			StartedAt time.Time
+			Pid       int
 		}
 		HostConfig struct {
 			Memory, MemoryReservation int64
@@ -178,7 +180,7 @@ func (d docker) Inspect(ctx context.Context, idOrName string) (*Container, error
 	return &Container{Sources: sources, ID: in.ID, Name: strings.TrimPrefix(in.Name, "/"), Status: in.State.Status, Image: in.Config.Image,
 		Labels: in.Config.Labels, MemoryMB: megabytes(in.HostConfig.Memory),
 		ReservationMB: megabytes(in.HostConfig.MemoryReservation), AutoRemove: in.HostConfig.AutoRemove,
-		NeverStarted: in.State.StartedAt.IsZero(), ExecIDs: in.ExecIDs, StartedAt: in.State.StartedAt}, nil
+		NeverStarted: in.State.StartedAt.IsZero(), Pid: in.State.Pid, ExecIDs: in.ExecIDs, StartedAt: in.State.StartedAt}, nil
 }
 
 func labelFilter(label string, more map[string][]string) url.Values {

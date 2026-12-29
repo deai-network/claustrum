@@ -31,6 +31,7 @@ type Gate struct {
 	Builds   string // "refuse" or "count-not"; without a Ledger, builds pass
 	Notes    *Notes
 
+	ooms    map[string]*oomSeen                  // by container id; the watcher's only (oom.go)
 	looking sync.Mutex                           // one Look at a time (watch.go)
 	look    func(ctx context.Context, id string) // nil: Look; a test's own
 

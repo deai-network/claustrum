@@ -14,6 +14,10 @@ type Note struct {
 	Kind string `json:"kind"`
 	Name string `json:"name"`
 	MB   int    `json:"mb"`
+	// Of a "container-oom" only (oom.go); absent where not known.
+	ID    string `json:"id,omitempty"`    // the container's
+	Kills int    `json:"kills,omitempty"` // programs ended since its last notice
+	Limit string `json:"limit,omitempty"` // "own": the container's; "below": not reached
 }
 
 // notesKept is how many notices are kept; the numbering goes on.
@@ -28,10 +32,16 @@ type Notes struct {
 }
 
 func (n *Notes) Add(kind, name string, mb int) {
+	n.add(Note{Kind: kind, Name: name, MB: mb})
+}
+
+// add is Add for a notice that says more; it gives it its number.
+func (n *Notes) add(note Note) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.last++
-	n.kept = append(n.kept, Note{N: n.last, Kind: kind, Name: name, MB: mb})
+	note.N = n.last
+	n.kept = append(n.kept, note)
 	if len(n.kept) > notesKept {
 		n.kept = slices.Delete(n.kept, 0, len(n.kept)-notesKept)
 	}

@@ -2,7 +2,8 @@
 //
 // Events by label, each one a Look; at every (re)connection first Of + Recount,
 // Stop of the excess with a notice, then the stream; reconnects after 1 s; every
-// 5 s Ledger.Retry. An "oom" event gives one notice per container and 10 s.
+// 5 s Ledger.Retry. An "oom" event gives one notice per container and 10 s
+// (oom.go).
 //
 // Only one look at a time (g.looking: Turn, the inspect or the list, and Seen or
 // Recount), so that an older "running" can't follow a newer "exited". What
@@ -156,6 +157,7 @@ func (g *Gate) connect(ctx context.Context, ready func() error) (<-chan Event, e
 		excess, err = g.count(ctx, ready != nil)
 	}
 	if err == nil && ready != nil {
+		g.oomBaselines(ctx)
 		err = ready()
 	}
 	if err != nil {
@@ -196,7 +198,6 @@ func (g *Gate) count(ctx context.Context, takeOver bool) ([]Held, error) {
 func (g *Gate) watch(ctx context.Context, events <-chan Event) {
 	retry := time.NewTicker(retryEvery)
 	defer retry.Stop()
-	told := map[string]time.Time{} // the last oom notice, by container id
 	for {
 		var again <-chan time.Time
 		if events == nil {
@@ -214,6 +215,7 @@ func (g *Gate) watch(ctx context.Context, events <-chan Event) {
 			if g.Ledger != nil {
 				g.Ledger.Retry()
 			}
+			g.missedOOMs(ctx)
 			unstopped.Range(func(k, _ any) bool {
 				if key := k.(containerKey); key.g == g {
 					g.Look(ctx, key.id)
@@ -227,25 +229,15 @@ func (g *Gate) watch(ctx context.Context, events <-chan Event) {
 			}
 			switch e.Action {
 			case "oom":
-				if last, ok := told[e.ID]; !ok || time.Since(last) >= oomEvery {
-					told[e.ID] = time.Now()
-					g.noteOOM(ctx, e)
-				}
+				g.oom(ctx, e)
 			case "start", "die", "stop", "kill", "update", "pause", "unpause", "destroy":
+				if s := g.ooms[e.ID]; s != nil && e.Action == "start" {
+					s.kills, s.own = 0, 0 // a run has a group of its own
+				}
 				if g.Ledger != nil {
 					g.Look(ctx, e.ID)
 				}
 			}
 		}
 	}
-}
-
-func (g *Gate) noteOOM(ctx context.Context, e Event) {
-	ctx, cancel := context.WithTimeout(ctx, dockerWait)
-	defer cancel()
-	name, mb := e.Name, 0
-	if c, err := g.Docker.Inspect(ctx, e.ID); err == nil && c != nil {
-		name, mb = c.Name, c.MemoryMB
-	}
-	g.Notes.Add("container-oom", name, mb)
 }
