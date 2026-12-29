@@ -30,9 +30,12 @@ type Mapping struct {
 
 // View is what the agent sees of the machine, as far as Docker may mount it:
 // the folders of Maps, and those of Same, which have the same path outside.
+// Hide are files and folders of the machine, named as they are outside, that
+// the view doesn't show although they lie in one of those.
 type View struct {
 	Maps []Mapping `json:"maps,omitempty"`
 	Same []string  `json:"same,omitempty"`
+	Hide []string  `json:"hide,omitempty"`
 }
 
 // below says whether path is root or lies below it; both are clean.
@@ -75,8 +78,8 @@ func (v View) refusal(p string) error {
 	} else if len(v.Maps) > 0 {
 		use = v.Maps[0].View
 	}
-	return &Refusal{Code: "path-refused", Text: "optio: " + p + " can't be mounted: on this machine Docker sees other files " +
-		"at that path than you do. Use a folder below " + use + "."}
+	return refusePath(p, " can't be mounted: on this machine Docker sees other files at that path than you do. "+
+		"Use a folder below "+use+".")
 }
 
 // Resolve gives the path outside of what the agent sees at p, or a *Refusal.
@@ -131,5 +134,53 @@ func (v View) Resolve(p string) (string, error) {
 	if !ok {
 		return "", v.refusal(p)
 	}
+	// Docker would show the machine's files below a folder that the view
+	// shows another one at
+	for _, m := range v.Maps {
+		if m.View != at && below(m.View, at) && m.View != m.Host {
+			return "", refusePath(p, " can't be mounted as a whole: in it "+m.View+
+				" is another folder for you than for Docker. Mount the folders in it one by one.")
+		}
+	}
+	if err := refuseHidden(p, followed(outside), v.Hide); err != nil {
+		return "", err
+	}
 	return outside, nil
+}
+
+func refusePath(p, why string) error {
+	return &Refusal{Code: "path-refused", Text: "optio: " + p + why}
+}
+
+// followed is path with its links followed outside. What isn't there, or can't
+// be looked at, keeps its name.
+func followed(path string) string {
+	rest := ""
+	for at := filepath.Clean(path); at != "/"; at = filepath.Dir(at) {
+		if real, err := filepath.EvalSymlinks(at); err == nil {
+			return filepath.Join(real, rest)
+		}
+		rest = filepath.Join(filepath.Base(at), rest)
+	}
+	return filepath.Join("/", rest)
+}
+
+// refuseHidden refuses the source p, which lies at real outside, if it is one of
+// hidden, lies below one or holds one.
+func refuseHidden(p, real string, hidden []string) error {
+	for _, h := range hidden {
+		if below(real, followed(h)) {
+			return refusePath(p, " can't be mounted: it isn't open to you here.")
+		}
+	}
+	for _, h := range hidden {
+		if below(followed(h), real) {
+			return refuseHolding(p, h)
+		}
+	}
+	return nil
+}
+
+func refuseHolding(p, hidden string) error {
+	return refusePath(p, " can't be mounted: it holds "+hidden+", which isn't open to you here.")
 }

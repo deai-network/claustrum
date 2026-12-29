@@ -49,7 +49,9 @@ shares no code with the sandbox, and the sandbox's scope above doesn't change by
   looked at.
 - Every command prints one line of JSON (`main.go`); callers go by the codes.
 - With `--map` or `--same` no path reaches Docker to be mounted that wasn't resolved
-  as the task sees it (`paths.go`). Without them nothing about paths changes.
+  as the task sees it (`paths.go`), and none that holds what the task sees
+  differently or not at all (a `--map` below it, a `--hide`, Docker's socket).
+  Without them nothing about paths changes.
 - Tests run against a fake Docker (`fake_test.go`), never a real one.
 
 ## License

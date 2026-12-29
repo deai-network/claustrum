@@ -368,12 +368,30 @@ func (g *Gate) device(o object, driverField, optionsField string) error {
 		return word == "bind" || word == "rbind"
 	})
 	if device := options["device"]; binds && device != "" {
-		if options["device"], err = g.View.Resolve(device); err != nil {
+		if options["device"], err = g.resolve(device); err != nil {
 			return err
 		}
 	}
 	o.set(optionsField, options)
 	return nil
+}
+
+// resolve is what Docker gets for a source in a view. Docker's own socket,
+// however the view leads there, is replaced by the gate's, and what holds it is
+// refused as a hidden path is.
+func (g *Gate) resolve(source string) (string, error) {
+	outside, err := g.View.Resolve(source)
+	if err != nil {
+		return "", err
+	}
+	real, upstream := followed(outside), followed(g.Upstream)
+	switch {
+	case real == upstream:
+		return g.Own, nil
+	case below(upstream, real):
+		return "", refuseHolding(source, g.Upstream)
+	}
+	return outside, nil
 }
 
 // sources puts the gate's socket where a bind or mount names Docker's real one,
@@ -403,7 +421,7 @@ func (g *Gate) sources(host object) error {
 			case isReal(source):
 				binds[i] = g.Own + ":" + rest
 			case g.View != nil && filepath.IsAbs(source):
-				outside, err := g.View.Resolve(source)
+				outside, err := g.resolve(source)
 				if err != nil {
 					return err
 				}
@@ -441,7 +459,7 @@ func (g *Gate) sources(host object) error {
 				case isReal(source):
 					source = g.Own
 				case g.View != nil && kind == "bind" && filepath.IsAbs(source):
-					if source, err = g.View.Resolve(source); err != nil {
+					if source, err = g.resolve(source); err != nil {
 						return err
 					}
 				}

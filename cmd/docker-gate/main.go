@@ -10,7 +10,8 @@
 // none: it labels what the task makes and refuses nothing for memory.
 //
 // With --map or --same the agent sees other paths than Docker, and what is to be
-// mounted is resolved as the agent sees it (paths.go).
+// mounted is resolved as the agent sees it (paths.go); --hide names what it
+// doesn't see of them.
 //
 // "serve" is the running gate; only "start" runs it (see serveArgs).
 package main
@@ -173,6 +174,9 @@ func serveArgs(o StartOptions) []string {
 	for _, s := range o.Same {
 		a = append(a, "--same", s)
 	}
+	for _, h := range o.Hide {
+		a = append(a, "--hide", h)
+	}
 	if o.BuildxKeepDir {
 		a = append(a, "--buildx-keep-dir")
 	}
@@ -267,9 +271,19 @@ func command(argv []string) (any, error) {
 			o.Same = append(o.Same, v)
 			return nil
 		})
+		fs.Func("hide", "", func(v string) error {
+			if !cleanAbs(v) {
+				return errors.New("an absolute path in its plain form")
+			}
+			o.Hide = append(o.Hide, v)
+			return nil
+		})
 		fs.BoolVar(&o.BuildxKeepDir, "buildx-keep-dir", false, "")
 		if err := parse("record", "dir", "label", "upstream"); err != nil {
 			return nil, err
+		}
+		if len(o.Hide) > 0 && o.view() == nil {
+			return nil, usageError(name + ": --hide goes with --map or --same")
 		}
 		given := map[string]bool{}
 		fs.Visit(func(f *flag.Flag) { given[f.Name] = f.Value.String() != "" })

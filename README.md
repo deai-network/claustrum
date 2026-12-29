@@ -288,13 +288,20 @@ another folder for them than for Docker, or nothing at all. `start` and `serve`
 are then told what the view shows, with or without a budget:
 
 - `--map VIEW=HOST` (repeatable): what the task sees below `VIEW` lies below `HOST`;
-- `--same PATH` (repeatable): `PATH` is the same folder for both.
+- `--same PATH` (repeatable): `PATH` is the same folder for both;
+- `--hide PATH` (repeatable): a file or folder of the machine, named as it is
+  outside, that the task doesn't see although it lies in one of those. It needs
+  a `--map` or a `--same`.
 
 All of them absolute paths without `.`, `..` or doubled slashes. With either one,
 every folder that is to be mounted (a bind, a mount of type `bind`, the `device`
 of a local volume that binds) is resolved as the task sees it, links included,
 and Docker gets the path outside. What doesn't end in a `--map` or a `--same` is
-refused with a reason; Docker's own socket is still replaced by the gate's. Named
+refused with a reason; Docker's own socket is still replaced by the gate's. Also
+refused are a folder that has a `--map`'s `VIEW` below it (unless `VIEW` and
+`HOST` are the same), since Docker would show the machine's files there, and a
+path that is a `--hide`, lies below one or holds one, links outside followed; a
+folder that holds Docker's socket is refused like one that holds a `--hide`. Named
 volumes, images, tmpfs and devices pass. The record holds the options, so a gate
 started again with `--keep` and without them judges as before. This guards
 against mistakes and is no lock: a link can change between the gate's look and

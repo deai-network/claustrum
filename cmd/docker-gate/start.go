@@ -46,9 +46,14 @@ type StartOptions struct {
 	Keep bool
 	// IdleEvery is how often the builder is looked at; 0: idleLookEvery. For
 	// tests only.
-	IdleEvery     time.Duration
-	Maps          []Mapping
-	Same          []string
+	IdleEvery time.Duration
+	// Maps and Same are the view of the machine that the agent has (View), and
+	// Hide what it doesn't show of them; without them no path is judged.
+	Maps []Mapping
+	Same []string
+	Hide []string
+	// BuildxKeepDir: B exists already and is mounted elsewhere. It is emptied
+	// where it would be removed or made anew, and stays.
 	BuildxKeepDir bool
 }
 
@@ -112,7 +117,7 @@ func Start(o StartOptions) (any, error) {
 	// A gate started again while its task runs judges as the one before.
 	if o.Keep && earlierErr == nil {
 		if o.view() == nil && earlier.View != nil {
-			o.Maps, o.Same = earlier.View.Maps, earlier.View.Same
+			o.Maps, o.Same, o.Hide = earlier.View.Maps, earlier.View.Same, earlier.View.Hide
 		}
 		o.BuildxKeepDir = o.BuildxKeepDir || earlier.BuildxKeepDir
 	}
@@ -211,7 +216,7 @@ func (o StartOptions) view() *View {
 	if len(o.Maps) == 0 && len(o.Same) == 0 {
 		return nil
 	}
-	return &View{Maps: o.Maps, Same: o.Same}
+	return &View{Maps: o.Maps, Same: o.Same, Hide: o.Hide}
 }
 
 // holdingSocket names those of the running containers that have the socket
