@@ -188,3 +188,25 @@ func TestHiddenPathsAreInTheRecord(t *testing.T) {
 		}
 	}
 }
+
+// The rule holds for every folder of the view, of either kind: what lies there
+// for the agent has to be what Docker would show there.
+func TestAFolderIsMountedAsAWholeOnlyIfAllInItIsTheSameForDocker(t *testing.T) {
+	for _, counting := range []bool{false, true} {
+		h, c := viewGate(t, counting)
+		w := c.work
+		machine(t, c, "tree/tmp/project", "tree/kept", "other")
+		// a working folder below a folder that is another one outside
+		h.g.View.Maps = append(h.g.View.Maps, Mapping{"/data", w + "/other"},
+			Mapping{"/fits", w + "/tree"}, Mapping{"/fits/kept", w + "/tree/kept"})
+		h.g.View.Same = append(h.g.View.Same, "/tmp/project", "/data/project")
+		link(t, "/tmp", filepath.Join(w, "to-tmp"))
+		h.judged("/tmp", whole("/tmp", "/tmp/project"))
+		h.judged(w+"/to-tmp", whole(w+"/to-tmp", "/tmp/project"))
+		h.judged("/data", whole("/data", "/data/project"))
+		h.judged("/tmp/project", "/tmp/project")
+		h.judged("/tmp/beside", c.short+"/beside")
+		// another name outside, but the same place as the folder above gives
+		h.judged("/fits", w+"/tree")
+	}
+}

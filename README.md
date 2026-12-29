@@ -298,8 +298,9 @@ every folder that is to be mounted (a bind, a mount of type `bind`, the `device`
 of a local volume that binds) is resolved as the task sees it, links included,
 and Docker gets the path outside. What doesn't end in a `--map` or a `--same` is
 refused with a reason; Docker's own socket is still replaced by the gate's. Also
-refused are a folder that has a `--map`'s `VIEW` below it (unless `VIEW` and
-`HOST` are the same), since Docker would show the machine's files there, and a
+refused are a folder that has another `--map` or `--same` below it whose place
+outside is not the one the folder's own place gives, since Docker would show
+other files there than the task sees, and a
 path that is a `--hide`, lies below one or holds one, links outside followed; a
 folder that holds Docker's socket is refused like one that holds a `--hide`. Named
 volumes, images, tmpfs and devices pass. The record holds the options, so a gate

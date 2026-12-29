@@ -134,18 +134,33 @@ func (v View) Resolve(p string) (string, error) {
 	if !ok {
 		return "", v.refusal(p)
 	}
-	// Docker would show the machine's files below a folder that the view
-	// shows another one at
-	for _, m := range v.Maps {
-		if m.View != at && below(m.View, at) && m.View != m.Host {
-			return "", refusePath(p, " can't be mounted as a whole: in it "+m.View+
-				" is another folder for you than for Docker. Mount the folders in it one by one.")
-		}
+	if inner := v.otherInside(at, outside); inner != "" {
+		return "", refusePath(p, " can't be mounted as a whole: in it "+inner+
+			" is another folder for you than for Docker. Mount the folders in it one by one.")
 	}
 	if err := refuseHidden(p, followed(outside), v.Hide); err != nil {
 		return "", err
 	}
 	return outside, nil
+}
+
+// otherInside names a folder of the view below at, the agent's path of a source
+// that lies at outside, where Docker would show something else than the agent
+// sees: one that isn't at the place outside that the source's own gives it.
+func (v View) otherInside(at, outside string) string {
+	roots := make([]string, 0, len(v.Maps)+len(v.Same))
+	for _, m := range v.Maps {
+		roots = append(roots, m.View)
+	}
+	for _, r := range append(roots, v.Same...) {
+		if r == at || !below(r, at) {
+			continue
+		}
+		if _, host, _ := v.root(r); host != filepath.Join(outside, strings.TrimPrefix(r, at)) {
+			return r
+		}
+	}
+	return ""
 }
 
 func refusePath(p, why string) error {
