@@ -38,7 +38,10 @@ func runLay(r *run, h Head) error {
 	err = l.members()
 	// also after a failure: what was given so far is kept
 	use, finishErr := l.store.Finish(l.alive)
-	if err = errors.Join(err, finishErr); err != nil {
+	if err == nil {
+		err = finishErr
+	}
+	if err != nil {
 		return err
 	}
 	if err := l.out.flush(); err != nil {

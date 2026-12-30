@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -322,11 +324,23 @@ func TestGivenWithWrongSumIsDamaged(t *testing.T) {
 
 // What the cache itself gives is compared too.
 func TestKeptWithWrongSumIsDamaged(t *testing.T) {
+	for _, kept := range []string{"aaab", "aaa", "aaaaa", ""} {
+		m := newMemStore()
+		useStore(t, m)
+		m.files[sumOf("aaaa")] = []byte(kept)
+		code, out, back := layCmd(t, newInput().head(testHead()).list(listOf().file("a", "aaaa").gz()))
+		if code != exitGivenUp || failedAs(t, back) != "damaged" || isWhole([]byte(out)) {
+			t.Errorf("%q: %d %q", kept, code, back)
+		}
+	}
+	// a list whose size is not that of the contents it names
+	l := listOf().file("a", "aaaa")
+	l.list[0].Size = 5
 	m := newMemStore()
+	m.put("aaaa")
 	useStore(t, m)
-	m.files[sumOf("aaaa")] = []byte("aaab")
-	code, out, back := layCmd(t, newInput().head(testHead()).list(listOf().file("a", "aaaa").gz()))
-	if code != exitGivenUp || failedAs(t, back) != "damaged" || isWhole([]byte(out)) {
+	if code, out, back := layCmd(t, newInput().head(testHead()).list(l.gz())); code != exitGivenUp ||
+		failedAs(t, back) != "damaged" || isWhole([]byte(out)) {
 		t.Error(code, back)
 	}
 }
@@ -521,6 +535,43 @@ func TestSignsOfLifeWhileALongFileIsOpened(t *testing.T) {
 	}
 }
 
+// slowRoom makes room for long, before it takes a file and at its end.
+type slowRoom struct {
+	*memStore
+	made func(alive func())
+}
+
+func (s slowRoom) Write(sum Sum, size int64, alive func(), r io.Reader) error {
+	s.made(alive)
+	return s.memStore.Write(sum, size, alive, r)
+}
+
+func (s slowRoom) Finish(alive func()) (Use, error) {
+	s.made(alive)
+	return s.memStore.Finish(alive)
+}
+
+func TestSignsOfLifeWhileRoomIsMade(t *testing.T) {
+	old := lineEvery
+	lineEvery = 0
+	t.Cleanup(func() { lineEvery = old })
+	var out, back bytes.Buffer
+	calls := 0
+	useStore(t, slowRoom{newMemStore(), func(alive func()) {
+		calls++
+		before := strings.Count(back.String(), `{"at":`)
+		alive()
+		if strings.Count(back.String(), `{"at":`) != before+1 {
+			t.Error("no sign of life in call", calls)
+		}
+	}})
+	l := listOf().file("a", "aaaa")
+	in := newInput().head(testHead()).list(l.gz()).given(giveThe(l.list, map[Sum]string{sumOf("aaaa"): "aaaa"}))
+	if code := runProgram([]string{"lay", "--cache", testCacheDir(t)}, &in.Buffer, &out, &back, io.Discard); code != 0 || calls != 2 {
+		t.Fatal(code, calls, back.String())
+	}
+}
+
 func TestSignsOfLifeWhileTheStoreIsOpened(t *testing.T) {
 	old := storeFor
 	t.Cleanup(func() { storeFor = old })
@@ -531,6 +582,34 @@ func TestSignsOfLifeWhileTheStoreIsOpened(t *testing.T) {
 	code, out, back := layCmd(t, newInput().head(testHead()).list(smallList().gz()))
 	if code != exitNoCache || out != "" || failedAs(t, back) != "busy" || !strings.HasPrefix(back, `{"at":0}`) {
 		t.Error(code, back)
+	}
+}
+
+// badEnd is a store whose Finish fails too.
+type badEnd struct{ *memStore }
+
+func (b badEnd) Finish(func()) (Use, error) { return Use{}, gaveUp("io", "the store's own trouble") }
+
+type badRead struct{ badEnd }
+
+func (badRead) Read(Sum, func(), io.Writer) error { return errors.New("no more") }
+
+func TestFirstFailureIsTold(t *testing.T) {
+	useStore(t, badEnd{newMemStore()})
+	l := listOf().file("a", "aaaa")
+	given := giveThe(l.list, map[Sum]string{sumOf("aaaa"): "aaab"})
+	if code, _, back := layCmd(t, newInput().head(testHead()).list(l.gz()).given(given)); code != exitGivenUp || failedAs(t, back) != "damaged" {
+		t.Error(code, back)
+	}
+	if code, out, back := layCmd(t, newInput().head(testHead()).list(listOf().gz())); code != exitGivenUp || failedAs(t, back) != "io" || isWhole([]byte(out)) {
+		t.Error(code, back)
+	}
+	// also when what went wrong has no code of its own
+	m := newMemStore()
+	m.put("aaaa")
+	useStore(t, badRead{badEnd{m}})
+	if _, _, back := layCmd(t, newInput().head(testHead()).list(l.gz())); strings.Contains(back, "own trouble") {
+		t.Error(back)
 	}
 }
 
@@ -588,7 +667,7 @@ func oddList() (*listBuilder, map[Sum]string) {
 		case "1970":
 			e.Mtime = -86400 * 365 * 10
 		case "suid":
-			e.Mode = 0o6755
+			e.Mode, e.User, e.Group = 0o6755, strings.Repeat("u", 32), strings.Repeat("g", 31)
 		case "far":
 			e.Mtime, e.UID, e.GID = 1<<33, 3_000_000, 4_000_000_000
 			e.User, e.Group = strings.Repeat("u", 31), strings.Repeat("g", 32)
@@ -611,14 +690,145 @@ func layAll(t *testing.T, l *listBuilder, contents map[Sum]string) []byte {
 	return []byte(out)
 }
 
+// only is a gzip tar of those members of targz that take names, headers and all.
+func only(t *testing.T, targz []byte, take func(name string) bool) []byte {
+	t.Helper()
+	z, err := gzip.NewReader(bytes.NewReader(targz))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	oz := gzip.NewWriter(&out)
+	w := tar.NewWriter(oz)
+	for r := tar.NewReader(z); ; {
+		h, err := r.Next()
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if take(h.Name) {
+			if err := w.WriteHeader(h); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.Copy(w, r); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := errors.Join(w.Close(), oz.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
+}
+
+// The archives that the engine itself wrote (testdata/make_joined.py), and
+// those of "lay" for the same lists, whatever the cache had of them. Only the
+// files may come in another order.
+func TestArchiveEqualsJoined(t *testing.T) {
+	lists, err := filepath.Glob("testdata/joined/*.list.gz")
+	if err != nil || len(lists) != 20 {
+		t.Fatal(len(lists), err)
+	}
+	inOrder := func(all []member) []member {
+		first := slices.IndexFunc(all, func(m member) bool { return m.Kind == 'f' || m.Kind == 'o' })
+		n := 0
+		for first+n < len(all) && (all[first+n].Kind == 'f' || all[first+n].Kind == 'o') {
+			n++
+		}
+		slices.SortFunc(all[first:first+n], func(a, b member) int { return strings.Compare(a.Path, b.Path) })
+		return all
+	}
+	devices := 0
+	for seed, name := range lists {
+		gz, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined, err := os.ReadFile(strings.Replace(name, ".list.gz", ".tar.gz", 1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := inOrder(membersOf(t, joined))
+		contents := map[string]string{}
+		for _, m := range want {
+			contents[strings.TrimPrefix(m.Path, "./")] = m.Contents
+			if m.Kind == 'o' {
+				devices++
+			}
+		}
+		list, err := readList(bytes.NewReader(gz))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// of ten files the cache has kept of them, and damaged one of these
+		for _, kept := range []int{0, 5, 10} {
+			rng := rand.New(rand.NewPCG(uint64(seed), uint64(kept)))
+			m := newMemStore()
+			useStore(t, m)
+			missing, damaged := map[string]bool{}, map[string]bool{}
+			for _, e := range list {
+				if e.Kind == 'f' && rng.IntN(10) < kept {
+					m.put(contents[e.Path])
+					if rng.IntN(10) == 0 {
+						m.damage(e.Sum)
+					}
+				}
+			}
+			for _, e := range list {
+				_, has := m.files[e.Sum]
+				missing["./"+e.Path] = e.Kind == 'o' || e.Kind == 'f' && !has
+				damaged["./"+e.Path] = e.Kind == 'f' && has && m.damaged[e.Sum]
+			}
+			in := newInput().head(testHead()).frame(frameList, gz).frame(frameListEnd, nil)
+			for _, some := range []map[string]bool{missing, damaged} {
+				given := only(t, joined, func(name string) bool { return some[name] })
+				if slices.Contains(slices.Collect(maps.Values(some)), true) {
+					in.given(given)
+				}
+			}
+			code, out, back := layCmd(t, in)
+			if code != 0 {
+				t.Errorf("%s, %d kept: %d %q", name, kept, code, back)
+				continue
+			}
+			got := inOrder(membersOf(t, []byte(out)))
+			if len(got) != len(want) {
+				t.Errorf("%s, %d kept: %d members, not %d", name, kept, len(got), len(want))
+				continue
+			}
+			for i := range want {
+				if got[i] != want[i] {
+					t.Errorf("%s, %d kept:\n got %+v\nwant %+v", name, kept, got[i], want[i])
+				}
+			}
+			if in.Len() != 0 {
+				t.Errorf("%s, %d kept: %d bytes unread", name, kept, in.Len())
+			}
+		}
+	}
+	if devices == 0 {
+		t.Error("no archive has a device")
+	}
+}
+
 // Both tars unpack the archive into the folder that the list describes.
 func TestArchiveIsUnpackedByGNUAndBusyBox(t *testing.T) {
 	l, contents := oddList()
 	archive := layAll(t, l, contents)
+	type owner struct {
+		uid, gid    int
+		user, group string
+	}
+	owners := map[string]owner{}
 	for _, m := range membersOf(t, archive) {
-		if m.Path == "./far" && (m.User != strings.Repeat("u", 31) || m.Group != "" || m.UID != 3_000_000 || m.GID != 4_000_000_000) {
-			t.Errorf("owner %+v", m)
-		}
+		owners[m.Path] = owner{m.UID, m.GID, m.User, m.Group}
+	}
+	if o := owners["./far"]; o != (owner{3_000_000, 4_000_000_000, strings.Repeat("u", 31), ""}) {
+		t.Errorf("owner %+v", o)
+	}
+	if o := owners["./suid"]; o != (owner{1000, 1000, "", strings.Repeat("g", 31)}) {
+		t.Errorf("owner %+v", o)
 	}
 	for name, command := range map[string][]string{
 		"GNU": {"tar", "-xzf", "-"}, "BusyBox": {"busybox", "tar", "-xzf", "-"},
