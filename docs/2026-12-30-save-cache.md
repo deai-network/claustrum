@@ -140,6 +140,9 @@ with the token is served at a time.
 | `N`: up to 8,192 checksums to keep, repeated, at most 2,000,000 in all; then `D`: what wasn't named goes. `D` is empty, or has one byte 1: what stays can't all be read again, so it is begun anew later (see "The limit") | `d` |
 | `F`: the end | `e`: `used`, `agents`, `kept`, `why` as JSON |
 
+Frames that belong together, a small file's `W`, `C` and `c` or its `C` and `c`, go out in one
+piece; how the bytes are cut on the way has no meaning.
+
 Before any answer `s`, empty, may come any number of times: still at work. After a
 failure, and at a frame, a length or a byte that isn't in the table, `keep` hangs up. A client that is silent after its token isn't hung up on; its
 place ends with `keep`. But it has to take what it is told: a sign of life or an answer
@@ -203,8 +206,16 @@ was last used, and the sizes and times of its packs.
 
 ## The limit
 
-- What the cache takes is counted anew each time: for every file the larger of its blocks
-  and its size rounded up to 4 KiB. No number is stored.
+- What the cache takes is counted by looking, before each write and with the cache's lock:
+  for every file the larger of its blocks and its size rounded up to 4 KiB. No number is
+  stored.
+- A session looks at everything at its beginning and at its end. Between them it keeps what
+  it found: an agent's folder is not listed again while its device, inode and times stand,
+  and a pack that is still listed not looked at again. Both only when the last change is a
+  minute old: a folder's time doesn't tell two changes within one tick of the clock apart,
+  and some file systems tell a file's blocks late. So what another session writes or removes,
+  or a killed one left, shows at the next write. This rests on two things that hold for
+  everything written here: with the lock only, and always under a new name.
 - A write holds the cache's lock from the count to the rename, so several sessions
   together stay within the limit too.
 - Room is made by removing whole agents: first those that `living` doesn't name, then the
@@ -236,4 +247,5 @@ was last used, and the sizes and times of its packs.
 `whole_test.go` and `kill_test.go` run the program as a whole on a real disk: folders that
 change at random, kills at every write, rename and unlink and at random moments, and a
 search for anything readable. `go test -short` runs a tenth of the random
-folders and a fifth of the random moments.
+folders and a fifth of the random moments. `bench_test.go` has rows for what a large cache and
+many small files cost; they run only with `-bench`.

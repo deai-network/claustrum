@@ -76,6 +76,11 @@ var (
 
 	cacheWait  = 2 * time.Minute // for the cache's lock
 	aliveEvery = time.Second     // signs of life come no closer than this
+
+	// settled is how long ago something must have changed before a count of it is
+	// believed later: a folder's time doesn't tell two changes within one tick of
+	// the clock apart, and some file systems tell the blocks late.
+	settled = time.Minute
 )
 
 const (
@@ -93,11 +98,35 @@ type cache struct {
 	head Head
 	fd   int
 
-	mu sync.Mutex // for budget; held with the cache's lock
+	mu sync.Mutex // for budget and known; held with the cache's lock
 	// budget is what this session may still add to the disk, so that a folder
 	// that comes finds its room; -1: only Head.Free counts.
 	budget int64
+	known  map[string]tally // by the agent's name: what the last count found
 }
+
+// tally is what an agent's folder took when it was looked at. Everybody changes
+// a folder with the cache's lock and by new names only, and that shows in the
+// folder's own times. So under the lock it still holds while they stand.
+type tally struct {
+	folder stamp
+	whole  bool // bytes holds while the folder's stamp stands
+	bytes  int64
+	// packs are those that lie there for long, and some that are gone by now: a
+	// pack never changes, and its name never comes again.
+	packs map[string]int64
+}
+
+// stamp is which folder it is and when it last changed.
+type stamp struct {
+	dev, ino     uint64
+	mtime, ctime unix.Timespec
+}
+
+func stampOf(st *unix.Stat_t) stamp { return stamp{uint64(st.Dev), st.Ino, st.Mtim, st.Ctim} }
+
+// isSettled: the last change is long enough ago; one from the future isn't.
+func isSettled(st *unix.Stat_t) bool { return time.Since(time.Unix(st.Mtim.Unix())) >= settled }
 
 // name is the cache's 32 hex digits, as they are sealed into every file.
 func (c *cache) name() string { return filepath.Base(c.dir) }
@@ -457,20 +486,29 @@ func (n census) others(agent string) []diskUse {
 	return list
 }
 
-// count looks what lies in the cache. finish: agents that are half removed are
-// removed first. Called with the cache's lock.
+// count looks what lies in the cache; what this session knows and still holds
+// isn't looked at again. finish: agents that are half removed are removed first.
+// Called with the cache's lock.
 func (c *cache) count(finish bool, alive func()) (census, error) {
 	var n census
 	names, err := namesIn(c.fd)
 	if err != nil {
 		return n, ioFailed("cannot read the cache's folder", err)
 	}
+	known := make(map[string]tally, len(names)) // who is gone is forgotten
 	for _, name := range names {
 		alive()
 		if finish && strings.HasPrefix(name, "x-") {
 			removeTree(c.fd, name, alive) // what can't be removed is counted
 		}
-		bytes, isDir, err := takenBy(c.fd, name)
+		var bytes int64
+		var isDir bool
+		if isHex32(name) {
+			known[name], isDir, err = c.agentTakes(name)
+			bytes = known[name].bytes
+		} else {
+			bytes, isDir, err = takenBy(c.fd, name)
+		}
 		if err != nil {
 			return n, ioFailed("cannot count what the cache takes", err)
 		}
@@ -484,7 +522,61 @@ func (c *cache) count(finish bool, alive func()) (census, error) {
 			n.agents = append(n.agents, a)
 		}
 	}
+	c.known = known
 	return n, nil
+}
+
+// agentTakes is takenBy for what bears an agent's name.
+func (c *cache) agentTakes(name string) (now tally, isDir bool, err error) {
+	fd, err := openBelowCache(c.fd, name)
+	if err == unix.ENOTDIR || err == unix.ELOOP {
+		now.bytes, isDir, err = takenBy(c.fd, name)
+		return now, isDir, err
+	} else if err != nil {
+		return now, false, unlessGone(err)
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return now, true, err
+	}
+	before := c.known[name]
+	now.folder = stampOf(&st)
+	if before.whole && before.folder == now.folder {
+		return before, true, nil
+	}
+	names, err := namesIn(fd)
+	if err != nil {
+		return now, true, unlessGone(err)
+	}
+	now.whole, now.packs = isSettled(&st), before.packs
+	if now.packs == nil {
+		now.packs = map[string]int64{}
+	}
+	for _, n := range names {
+		bytes, isKnown := now.packs[n]
+		if !isKnown {
+			err := unix.Fstatat(fd, n, &st, unix.AT_SYMLINK_NOFOLLOW)
+			switch {
+			case err == unix.ENOENT:
+				continue
+			case err == nil && st.Mode&unix.S_IFMT == unix.S_IFDIR:
+				// none that the program made; what changes in it doesn't show here
+				now.whole = false
+				bytes, _, err = takenBy(fd, n)
+			case err == nil:
+				bytes = takes(&st)
+				if strings.HasPrefix(n, "p-") && isSettled(&st) {
+					now.packs[n] = bytes
+				}
+			}
+			if err != nil {
+				return now, true, err
+			}
+		}
+		now.bytes += bytes
+	}
+	return now, true, nil
 }
 
 // namesIn lists an open folder.
@@ -802,11 +894,12 @@ func (c *cache) makeRoom(alive func()) (use Use, err error) {
 	return use, err
 }
 
-// use counts what the cache takes and how many agents are in it, and removes
-// nothing. Kept and Why are the caller's to fill in.
+// use counts what the cache takes and how many agents are in it, all of it anew,
+// and removes nothing. Kept and Why are the caller's to fill in.
 func (c *cache) use(alive func()) (use Use, err error) {
 	alive = paced(alive)
 	err = c.locked(alive, func() error {
+		c.known = nil
 		now, err := c.count(false, alive)
 		use = now.use()
 		return err

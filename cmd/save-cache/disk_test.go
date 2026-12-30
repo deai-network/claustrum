@@ -1394,6 +1394,11 @@ const (
 
 // momentWriter is one of the processes of TestLimitHoldsAtEveryMoment.
 func momentWriter(t *testing.T, dir string) {
+	// half of them believe a count of what stood still so long; the others look
+	// at all that is there, as it is all new
+	if rand.IntN(2) == 0 {
+		settled = 20 * time.Millisecond
+	}
 	puts, stored := 0, 0
 	for puts < 200 {
 		h := diskHead(agentNo(rand.IntN(momentAgents)))
