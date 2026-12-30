@@ -119,16 +119,19 @@ func TestFullDiskWhileDroppingIsAnEnd(t *testing.T) {
 // Packs that fill the limit to its brim leave no room for the index: the newest
 // pack of this session goes for it, and the older ones stay and are named.
 func TestPacksToTheBrimLeaveRoomForTheIndex(t *testing.T) {
+	// by the sizes alone: how many blocks a disk gives differs from time to time
+	swap(t, &blocksOf, func(*unix.Stat_t) int64 { return 0 })
 	a, b := string(noise(1, packSize)), string(noise(2, packSize))
 	folder := tree(t, map[string]string{"a": a, "b": b})
 	l := listOf().file("a", a).file("b", b)
 	dir := testCacheDir(t)
-	if got := diskFill(t, dir, folder, l, nil); !got.end.Kept {
+	got := diskFill(t, dir, folder, l, nil)
+	if !got.end.Kept {
 		t.Fatal(got)
 	}
-	used := takenBelow(dir)
+	used := got.end.Used
 	dir = testCacheDir(t)
-	got := diskFill(t, dir, folder, l, map[string]any{"limit": used - 1, "size": used - 5000})
+	got = diskFill(t, dir, folder, l, map[string]any{"limit": used - 1, "size": used - 5000})
 	if got.code != exitDone || got.end.Kept || got.end.Why != "no-room" {
 		t.Fatal(got)
 	}
