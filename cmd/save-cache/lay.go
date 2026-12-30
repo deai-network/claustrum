@@ -57,7 +57,10 @@ func runLay(r *run, h Head) error {
 	if err := r.out.end(l.end); err != nil {
 		return err
 	}
-	return l.out.close()
+	// Said is said: the exit code never speaks against the last line. All members
+	// are out; when tar doesn't get the archive's end, tar itself fails.
+	l.out.close()
+	return nil
 }
 
 // laying is one run of "lay".

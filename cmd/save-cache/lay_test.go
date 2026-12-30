@@ -610,6 +610,33 @@ func TestFirstFailureIsTold(t *testing.T) {
 	}
 }
 
+// Whoever starts it goes by the exit code and the last line, so they never say
+// two things: with an "end" it is 0, else there is a "failed".
+func TestEndAndExitCodeSayTheSame(t *testing.T) {
+	m := newMemStore()
+	useStore(t, m)
+	m.put("aaaa")
+	stdin := func() io.Reader { return newInput().head(testHead()).list(listOf().file("a", "aaaa").gz()) }
+	dir := testCacheDir(t)
+	_, whole, _ := runCmd(stdin(), "lay", "--cache", dir)
+	ends := 0
+	for n := range len(whole) + 1 {
+		var back bytes.Buffer
+		code := runProgram([]string{"lay", "--cache", dir}, stdin(), &cutWriter{n}, &back, io.Discard)
+		all := linesOf(t, back.String())
+		last := all[len(all)-1]
+		if (code == exitDone) != (last.End != nil) || (code == exitGivenUp) != (last.Failed != nil) {
+			t.Fatalf("tar takes %d of %d bytes: exit %d and %s", n, len(whole), code, back.String())
+		}
+		if last.End != nil {
+			ends++
+		}
+	}
+	if ends < 2 || ends > len(whole) {
+		t.Error("ends:", ends, "of", len(whole))
+	}
+}
+
 // failing is a store in which one kind of call fails; asked counts the calls of
 // that kind.
 type failing struct {
