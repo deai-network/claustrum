@@ -55,10 +55,10 @@ func TestListKeepsBytesOfNames(t *testing.T) {
 	in.frame(frameList, gz[:10]).frame(frameList, nil).frame(frameList, gz[10:]).frame(frameListEnd, nil)
 	in.list(listOf().file("x", "y").gz())
 	e := newEngine(&in.Buffer)
-	if l, err := e.list(); err != nil || !reflect.DeepEqual(l, want) {
+	if l, err := e.list(nobody); err != nil || !reflect.DeepEqual(l, want) {
 		t.Fatal(l, err)
 	}
-	if l, err := e.list(); err != nil || len(l) != 1 || l[0].Path != "x" {
+	if l, err := e.list(nobody); err != nil || len(l) != 1 || l[0].Path != "x" {
 		t.Fatal("the second list:", l, err)
 	}
 }
@@ -96,7 +96,7 @@ func TestListWithoutItsEndIsBadInput(t *testing.T) {
 		"a G between": newInput().frame(frameList, gz[:5]).frame(frameGiven, nil),
 		"l with data": newInput().frame(frameList, gz).frame(frameListEnd, []byte("x")),
 	} {
-		if _, err := newEngine(&in.Buffer).list(); codeOf(err) != "bad-input" {
+		if _, err := newEngine(&in.Buffer).list(nobody); codeOf(err) != "bad-input" {
 			t.Errorf("%s: %v", name, err)
 		}
 	}

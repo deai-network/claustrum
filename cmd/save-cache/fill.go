@@ -19,7 +19,7 @@ func runFill(r *run, h Head) error {
 	seen := map[Sum]bool{}
 	awake := map[Sum]bool{} // named by a part that can be read
 	for i := range lists {
-		l, err := r.in.list()
+		l, err := r.in.list(nobody)
 		if err != nil {
 			return err
 		}

@@ -27,14 +27,15 @@ import (
 // A store that fails once something was asked for is no failure: the rest comes
 // from the engine, and the end says that it isn't kept ("failed").
 func runLay(r *run, h Head) error {
-	list, err := r.in.list()
+	l := &laying{r: r, gone: map[Sum]bool{}}
+	list, err := r.in.list(l.alive)
 	if err != nil {
 		return err
 	}
 	if err := checkPaths(list); err != nil {
 		return err
 	}
-	l := &laying{r: r, list: list, gone: map[Sum]bool{}}
+	l.list = list
 	if l.store, err = storeFor(r, h, l.alive); err != nil {
 		return err
 	}
@@ -277,7 +278,7 @@ func (l *laying) given(at []int) error {
 	for _, i := range at {
 		wanted[l.list[i].Path] = i
 	}
-	in := l.r.in.given()
+	in := l.r.in.given(l.alive)
 	z, err := gzip.NewReader(in)
 	if err != nil {
 		return badGiven(err)

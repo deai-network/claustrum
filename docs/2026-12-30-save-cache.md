@@ -106,9 +106,12 @@ whoever notes them keeps the numbers from before. The codes `io` and `busy` are 
 cache that fails before that. A `delete` never waits for a `lay` and never says `busy`; a `lay`
 that runs beside it goes on without the cache in this way.
 
-`lay` gives signs of life also while it waits for a lock, makes room or opens packs. Both
-sides count silence only while they wait for the other, and give up after 60 s without a
-byte (`broken-off`).
+`lay` gives signs of life also while it waits for a lock, makes room or opens packs, and
+answers the frames that it takes, an empty `G` too, with an `at` where its last line is older
+than 5 s. So an engine that reads long before it has something to give, and sends an empty `G`
+meanwhile, hears that the program is there; from one that hangs it hears nothing. Both sides
+count silence only while they wait for the other, and give up after 60 s without a byte
+(`broken-off`).
 
 ## What `fill` does
 
