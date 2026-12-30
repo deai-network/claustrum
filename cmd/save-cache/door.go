@@ -266,7 +266,9 @@ func (p *peer) answer(typ byte, payload []byte) error {
 
 // write sends a frame; p.mu is held. Contents may wait for as long as the client
 // likes: "lay" takes none while tar is slow. Anything else it takes at once, or
-// it is hung up on for good, since half of the frame may have gone out.
+// it is hung up on for good, since half of the frame may have gone out. A sign of
+// life takes contents that still wait along, and they have no longer than it: it
+// is given with the cache's lock held.
 func (p *peer) write(typ byte, payload []byte, now bool) error {
 	if p.gone {
 		return errHangUp
@@ -276,7 +278,7 @@ func (p *peer) write(typ byte, payload []byte, now bool) error {
 	if typ == doorContent || typ == doorContentEnd {
 		p.part = true
 	} else {
-		if p.part {
+		if p.part && typ != doorStill {
 			err = p.out.Flush() // as patient as contents are
 		}
 		p.c.SetWriteDeadline(time.Now().Add(doorTaken))

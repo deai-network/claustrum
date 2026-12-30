@@ -204,6 +204,62 @@ func TestClientThatReadsNothingHoldsNoOtherAgentUp(t *testing.T) {
 	k.end()
 }
 
+// The same where contents for that client still wait when a later request of it
+// makes room: the sign of life that is given then, with the cache's lock held,
+// doesn't wait for them without end.
+func TestContentsNobodyTakesHoldNoOtherAgentUp(t *testing.T) {
+	swap(t, &doorTaken, 100*time.Millisecond)
+	swap(t, &cacheWait, 3*time.Second)
+	dir := testCacheDir(t)
+	h := diskHead(testAgent)
+	h.Key, h.Size = testKey, 100<<20
+	s, err := openStore(dir, h, nobody)
+	must(t, err)
+	small := write(t, s, noise(1, 1000))
+	wantRead(t, s, small, noise(1, 1000)) // its pack is open: reading it gives no sign of life
+	big := noise(2, 6*packSize)           // so many packs that some are written before its end
+
+	// a pipe holds nothing: whatever is sent waits for its reader
+	client, far := net.Pipe()
+	d := &door{token: []byte(testToken), done: make(chan struct{}), place: make(chan struct{}, 1),
+		clients: map[net.Conn]bool{}, store: s}
+	d.wg.Add(1)
+	go d.client(far)
+	hungUp := make(chan struct{})
+	go func() {
+		defer close(hungUp)
+		writeFrame(client, doorToken, []byte(testToken))
+		// both in one go, so that the first one's answer waits for the second's
+		var both bytes.Buffer
+		writeFrame(&both, doorRead, small[:])
+		writeFrame(&both, doorWrite, writeHead(sumOf(string(big)), uint64(len(big))))
+		client.Write(both.Bytes())
+		for piece := range slices.Chunk(big, maxFrame) {
+			if writeFrame(client, doorContent, piece) != nil {
+				return
+			}
+		}
+		t.Error("all of it was taken: no sign of life came while contents waited")
+	}()
+	h.Agent = agentNo(2)
+	other := mustOpen(t, dir, h)
+	for there := true; there; {
+		if _, err := other.makeRoom(nobody); err != nil {
+			t.Error("another agent:", err)
+			break
+		}
+		select {
+		case <-hungUp:
+			there = false
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	client.Close()
+	<-hungUp
+	d.wg.Wait()
+	finish(t, s)
+}
+
 // before is a store that something happens to before its first call of a kind.
 type before struct {
 	Store
