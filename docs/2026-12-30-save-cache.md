@@ -101,8 +101,9 @@ failed, `used` and `agents` are 0: nothing was counted. The codes `io` and `busy
 cache that fails before that. A `delete` never waits for a `lay` and never says `busy`; a `lay`
 that runs beside it goes on without the cache in this way.
 
-Both sides count silence only while they wait for the other, and give up after 60 s
-without a byte (`broken-off`).
+`lay` gives signs of life also while it waits for a lock, makes room or opens packs. Both
+sides count silence only while they wait for the other, and give up after 60 s without a
+byte (`broken-off`).
 
 ## What `fill` does
 
@@ -202,6 +203,9 @@ was last used, and the sizes and times of its packs.
 - When after a drop its packs are above `size` + `size`/4 + 64 MiB, dead parts included,
   its contents are removed and filled anew; not when a part with `at` null names some that
   are there, since those can't be read again.
+- `need` counts only when `for` and the cache have the same device number. Two subvolumes of
+  one btrfs, or two datasets of one ZFS pool, share their free space but not that number: there
+  the cache makes no room for a folder that comes. `free` holds there too.
 - When nothing more may go: `no-room`. When `free` would not stay free, or the disk
   refuses: `disk-full`, and nobody goes for that. What is stored stays.
 - An index that finds no room inside the limit takes the newest pack of its session with it,
