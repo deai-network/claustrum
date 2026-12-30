@@ -221,7 +221,10 @@ was last used, and the sizes and times of its packs.
   minute old: a folder's time doesn't tell two changes within one tick of the clock apart,
   and some file systems tell a file's blocks late. So what another session writes or removes,
   or a killed one left, shows at the next write. This rests on two things that hold for
-  everything written here: with the lock only, and always under a new name.
+  everything written here: with the lock only, and always under a new name. And it needs a file
+  system that moves a folder's time when a name in it comes or goes. Where that time never
+  moves, a session doesn't see what is written meanwhile, its own writes neither, and can go
+  above the limit until the next one begins.
 - A write holds the cache's lock from the count to the rename, so several sessions
   together stay within the limit too.
 - Room is made by removing whole agents: first those that `living` doesn't name, then the
