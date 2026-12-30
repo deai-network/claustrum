@@ -18,6 +18,10 @@ import (
 // of length (big endian, at most maxFrame), the payload.
 const maxFrame = 1 << 20
 
+// maxTokenFrame limits the first frame at the door, before the token is
+// checked.
+const maxTokenFrame = 4 << 10
+
 // From the engine.
 const (
 	frameHead     byte = 'H' // the head, JSON
@@ -52,7 +56,10 @@ const (
 var silence = 60 * time.Second
 
 // readFrame reads one frame: io.EOF when the input ends between two frames.
-func readFrame(r io.Reader) (byte, []byte, error) {
+func readFrame(r io.Reader) (byte, []byte, error) { return readFrameMax(r, maxFrame) }
+
+// readFrameMax is readFrame for a payload of at most limit bytes.
+func readFrameMax(r io.Reader, limit int) (byte, []byte, error) {
 	var h [5]byte
 	if n, err := io.ReadFull(r, h[:]); err != nil {
 		if n == 0 && err == io.EOF {
@@ -61,7 +68,7 @@ func readFrame(r io.Reader) (byte, []byte, error) {
 		return 0, nil, cutOff(err)
 	}
 	size := binary.BigEndian.Uint32(h[1:])
-	if size > maxFrame {
+	if size > uint32(limit) {
 		return 0, nil, badInput("a frame is too long")
 	}
 	payload := make([]byte, size)
@@ -147,7 +154,8 @@ func (p *patient) read(b []byte, wait time.Duration) (int, error) {
 type Part struct{ At *string }
 
 // Head is what the engine says first. Limit and Most are -1 for null. Living is
-// nil when the engine didn't tell, and empty when no agent lives.
+// nil when the engine didn't tell, and empty when no agent lives. SpareOwn is
+// true unless the engine says false.
 type Head struct {
 	Agent                         string
 	Key                           []byte
@@ -192,7 +200,7 @@ func parseHead(payload []byte, cmd string, door bool) (Head, error) {
 		Need     *int64          `json:"need"`
 		For      string          `json:"for"`
 		Token    string          `json:"token"`
-		SpareOwn bool            `json:"spare_own"`
+		SpareOwn *bool           `json:"spare_own"`
 		Living   []string        `json:"living"`
 		Parts    []struct {
 			At *string `json:"at"`
@@ -205,7 +213,8 @@ func parseHead(payload []byte, cmd string, door bool) (Head, error) {
 	if raw.V != 1 {
 		return bad("v is not 1")
 	}
-	h := Head{Limit: -1, Most: -1, Free: defaultFree, For: raw.For, SpareOwn: raw.SpareOwn}
+	h := Head{Limit: -1, Most: -1, Free: defaultFree, For: raw.For,
+		SpareOwn: raw.SpareOwn == nil || *raw.SpareOwn}
 	for _, n := range []struct {
 		from *int64
 		to   *int64

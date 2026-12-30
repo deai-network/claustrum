@@ -12,7 +12,8 @@ type Sum [32]byte
 var (
 	// ErrGone: the contents aren't there, or what is there is damaged.
 	ErrGone = errors.New("the contents are gone")
-	// ErrFull: there is no room for it.
+	// ErrFull: there is no room for it. It comes wrapped, as errNoRoom or
+	// errDiskFull: ask with errors.Is, never ==.
 	ErrFull = errors.New("no room in the cache")
 	// ErrWrong: what was given is not what the checksum says.
 	ErrWrong = errors.New("the contents don't have their checksum")
@@ -33,7 +34,8 @@ type Use struct {
 // Its methods are called from one goroutine at a time.
 //
 // alive is what a method calls while it takes long, before it can answer: for
-// Read after each pack that was opened. It is never nil; where nobody has to
+// Read after each pack that was opened, and where room is made or a lock is
+// waited for. It is never nil; where nobody has to
 // know, pass nobody. It is called on the caller's goroutine or one at a time.
 type Store interface {
 	// Have says for each checksum whether its contents are there.
@@ -43,11 +45,12 @@ type Store interface {
 	// Write keeps the size bytes that r gives: ErrFull, ErrWrong. It may
 	// return before r is read to its end; a caller that needs the rest of r
 	// reads it itself.
-	Write(sum Sum, size int64, r io.Reader) error
+	Write(sum Sum, size int64, alive func(), r io.Reader) error
 	// Drop removes everything of this agent that keep doesn't name.
 	Drop(keep []Sum, alive func()) error
-	// Finish ends the session with the store: nothing is called after it.
-	Finish() (Use, error)
+	// Finish ends the session with the store: nothing is called after it. Kept
+	// and Why of its Use are the store's (the numbers are cache.use's).
+	Finish(alive func()) (Use, error)
 }
 
 // nobody is the alive of a caller that has nobody to tell.

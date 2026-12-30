@@ -305,3 +305,37 @@ func TestKeepHasItsToken(t *testing.T) {
 		t.Errorf("%q %v", b.String(), err)
 	}
 }
+
+func TestHeadWithoutSpareOwnSparesIt(t *testing.T) {
+	for _, cmd := range []string{"lay", "fill", "keep", "trim"} {
+		m := testHead()
+		m["token"], m["parts"] = "tok", []any{}
+		if cmd == "trim" {
+			delete(m, "key")
+		}
+		for _, c := range []struct {
+			told any // nil: left out
+			want bool
+		}{{nil, true}, {false, false}, {true, true}} {
+			if delete(m, "spare_own"); c.told != nil {
+				m["spare_own"] = c.told
+			}
+			h, err := newEngine(&newInput().head(m).Buffer).head(cmd, false)
+			if err != nil || h.SpareOwn != c.want {
+				t.Errorf("%s, told %v: %v %v", cmd, c.told, h.SpareOwn, err)
+			}
+		}
+	}
+}
+
+func TestAFrameWithItsOwnSmallLimit(t *testing.T) {
+	var buf bytes.Buffer
+	writeFrame(&buf, doorToken, make([]byte, maxTokenFrame))
+	if typ, p, err := readFrameMax(&buf, maxTokenFrame); err != nil || typ != doorToken || len(p) != maxTokenFrame {
+		t.Fatal(typ, len(p), err)
+	}
+	writeFrame(&buf, doorToken, make([]byte, maxTokenFrame+1))
+	if _, _, err := readFrameMax(&buf, maxTokenFrame); codeOf(err) != "bad-input" {
+		t.Error("too long for the first frame:", err)
+	}
+}
