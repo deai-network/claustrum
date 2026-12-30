@@ -160,7 +160,9 @@ may be held at that moment. Contents wait for as long as it likes. The socket is
 
 When one of these folders has another mode, the program sets it back to 0700 and goes on, also
 when it couldn't open the folder: only for a real folder of the account's own, never through a
-link, and never for `~/.cache` or anything above it. If that doesn't help, the answer is `io`.
+link, and never for `~/.cache` or anything above it. A file here that its mode keeps closed gets
+0600 again in the same way: only a plain file of the account's own that has no other name. If
+that doesn't help, the answer is `io`.
 
 A file is cut every 4 MiB. A full piece has a pack of its own; the last or only piece of
 a file shares one with others. A pack is its pieces one after the other, packed with
