@@ -69,6 +69,9 @@ var (
 	ownUser   = os.Geteuid
 	fallocate = unix.Fallocate
 	flock     = unix.Flock
+	writeTo   = unix.Write
+	renameAt  = unix.Renameat
+	unlinkAt  = unix.Unlinkat
 
 	cacheWait  = 2 * time.Minute // for the cache's lock
 	aliveEvery = time.Second     // signs of life come no closer than this
@@ -480,7 +483,7 @@ func removeTree(dir int, name string, alive func()) error {
 		return unlessGone(err)
 	}
 	if st.Mode&unix.S_IFMT != unix.S_IFDIR {
-		return unlessGone(unix.Unlinkat(dir, name, 0))
+		return unlessGone(unlinkAt(dir, name, 0))
 	}
 	err := within(dir, name, func(fd int, names []string) error {
 		var first error
@@ -494,14 +497,14 @@ func removeTree(dir int, name string, alive func()) error {
 	if err != nil {
 		return unlessGone(err)
 	}
-	return unlessGone(unix.Unlinkat(dir, name, unix.AT_REMOVEDIR))
+	return unlessGone(unlinkAt(dir, name, unix.AT_REMOVEDIR))
 }
 
 // removeAgent removes an agent whole. The new name first: a kill in the middle
 // leaves no agent with a part of its contents. Called with the cache's lock.
 func (c *cache) removeAgent(name string, alive func()) error {
 	gone := "x-" + random()
-	if err := unix.Renameat(c.fd, name, c.fd, gone); err != nil {
+	if err := renameAt(c.fd, name, c.fd, gone); err != nil {
 		return unlessGone(err)
 	}
 	return removeTree(c.fd, gone, alive)
@@ -786,10 +789,10 @@ func (c *cache) deleteFrom(above int) (gone bool, err error) {
 		}
 	}
 	// The lock's file goes last. From here on whoever waited for it finds none.
-	if err := unix.Unlinkat(c.fd, lockName, 0); err != nil {
+	if err := unlinkAt(c.fd, lockName, 0); err != nil {
 		return false, ioFailed("cannot remove the cache", err)
 	}
-	switch err := unix.Unlinkat(above, c.name(), unix.AT_REMOVEDIR); err {
+	switch err := unlinkAt(above, c.name(), unix.AT_REMOVEDIR); err {
 	case nil, unix.ENOENT:
 		return true, nil
 	case unix.ENOTEMPTY, unix.EEXIST:
@@ -919,12 +922,12 @@ func (a *agentDir) write(name string, data []byte, room int64) (took int64, err 
 	case took > room:
 		err = errNoRoom
 	default:
-		if err = unix.Renameat(a.fd, fresh, a.fd, name); err != nil {
+		if err = renameAt(a.fd, fresh, a.fd, name); err != nil {
 			err = refused(err)
 		}
 	}
 	if err != nil {
-		unix.Unlinkat(a.fd, fresh, 0)
+		unlinkAt(a.fd, fresh, 0)
 	}
 	return took, err
 }
@@ -942,7 +945,7 @@ func fillFile(fd int, data []byte) (took int64, err error) {
 		}
 	}
 	for len(data) > 0 {
-		n, err := unix.Write(fd, data)
+		n, err := writeTo(fd, data)
 		if err != nil && err != unix.EINTR {
 			return 0, err
 		}
