@@ -556,7 +556,7 @@ func TestSignsOfLifeAreFew(t *testing.T) {
 	}
 }
 
-func TestSignsOfLifeWhileALongFileIsOpened(t *testing.T) {
+func TestSignsOfLifeThroughTheDoor(t *testing.T) {
 	set(t, &silence, 200*time.Millisecond)
 	set(t, &doorEvery, 0)
 	s := &lively{newMemStore(), 10, 50 * time.Millisecond} // longer than silence in all
