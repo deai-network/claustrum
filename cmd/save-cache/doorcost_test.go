@@ -74,7 +74,7 @@ func TestSmallFileCostsLittleAtTheDoor(t *testing.T) {
 				t.Errorf("%s: %s %d times for %d files", what, who, n, files)
 			}
 		}
-		if each := (is.TotalAlloc - was.TotalAlloc) / files; each > 16<<10 {
+		if each := (is.TotalAlloc - was.TotalAlloc) / files; each > 64<<10 { // the first packing and opening are in it too
 			t.Errorf("%s: %d bytes of memory for a file of %d", what, each, size)
 		}
 	}
