@@ -67,6 +67,7 @@ var (
 	blocksOf  = func(st *unix.Stat_t) int64 { return st.Blocks }
 	deviceOf  = deviceOfPath
 	ownUser   = os.Geteuid
+	ownerOf   = func(st *unix.Stat_t) int { return int(st.Uid) }
 	fallocate = unix.Fallocate
 	flock     = unix.Flock
 	writeTo   = unix.Write
@@ -169,9 +170,12 @@ func openCacheFolder(dir string, create bool) (above, fd int, err error) {
 }
 
 // openOwn opens a folder that has to be the account's own and no link, made if
-// told to; closed: with mode 0700.
+// told to; closed: with mode 0700, put back when it has another.
 func openOwn(at int, name string, create, closed bool) (int, error) {
 	fd, err := unix.Openat(at, name, openDir, 0)
+	if err == unix.EACCES && closed && unbar(at, name) {
+		fd, err = unix.Openat(at, name, openDir, 0)
+	}
 	if err == unix.ENOENT && create {
 		if err = unix.Mkdirat(at, name, 0o700); err != nil && err != unix.EEXIST {
 			return -1, err
@@ -185,14 +189,14 @@ func openOwn(at int, name string, create, closed bool) (int, error) {
 	case unix.ELOOP, unix.ENOTDIR:
 		return -1, errNotOurs
 	case unix.EACCES:
-		if unix.Fstatat(at, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && int(st.Uid) != ownUser() {
+		if unix.Fstatat(at, name, &st, unix.AT_SYMLINK_NOFOLLOW) == nil && ownerOf(&st) != ownUser() {
 			return -1, errNotOurs
 		}
 		return -1, err
 	default:
 		return -1, err
 	}
-	if err == nil && int(st.Uid) != ownUser() {
+	if err == nil && ownerOf(&st) != ownUser() {
 		err = errNotOurs
 	}
 	if err == nil && closed && st.Mode&0o777 != 0o700 {
@@ -203,6 +207,53 @@ func openOwn(at int, name string, create, closed bool) (int, error) {
 		return -1, err
 	}
 	return fd, nil
+}
+
+// unbar gives a folder that can't be opened mode 0700, when it is this
+// account's own and no link: whether it did. What it looks at is what it
+// changes, also when another folder is put in its place meanwhile.
+func unbar(at int, name string) bool {
+	fd, err := unix.Openat(at, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return false
+	}
+	defer unix.Close(fd)
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || ownerOf(&st) != ownUser() {
+		return false
+	}
+	// fchmod takes no descriptor of O_PATH; this name leads to the folder itself
+	return unix.Chmod(fmt.Sprintf("/proc/self/fd/%d", fd), 0o700) == nil
+}
+
+// setBack gives an open folder of the program mode 0700 again. Whoever may not
+// look into the cache may still be able to change a folder's mode. Where it
+// can't be done, what comes next fails as it would have.
+func setBack(fd int) {
+	var st unix.Stat_t
+	if unix.Fstat(fd, &st) == nil && st.Mode&0o777 != 0o700 && ownerOf(&st) == ownUser() {
+		unix.Fchmod(fd, 0o700)
+	}
+}
+
+// isMade says whether the program gives a folder in the cache such a name: an
+// agent's, or that of one that is being removed.
+func isMade(name string) bool { return isHex32(name) || strings.HasPrefix(name, "x-") }
+
+// openBelowCache opens a folder in the cache, whoever's it is; one that the
+// program made has mode 0700 then.
+func openBelowCache(dir int, name string) (int, error) {
+	fd, err := unix.Openat(dir, name, openDir, 0)
+	if !isMade(name) {
+		return fd, err
+	}
+	if err == unix.EACCES && unbar(dir, name) {
+		fd, err = unix.Openat(dir, name, openDir, 0)
+	}
+	if err == nil {
+		setBack(fd)
+	}
+	return fd, err
 }
 
 func openLock(dir int, create bool) (int, error) {
@@ -243,6 +294,7 @@ func isAt(fd, dir int, name string) bool {
 // may have been removed between the opening and the lock, so it is looked for
 // again: a lock counts only for the file that is there.
 func (c *cache) lock(create bool, alive func()) (int, error) {
+	setBack(c.fd)
 	pause := time.Millisecond
 	for end := time.Now().Add(cacheWait); ; {
 		fd, err := openLock(c.fd, create)
@@ -464,7 +516,7 @@ func unlessGone(err error) error {
 }
 
 func within(dir int, name string, do func(fd int, names []string) error) error {
-	fd, err := unix.Openat(dir, name, openDir, 0)
+	fd, err := openBelowCache(dir, name)
 	if err != nil {
 		return err
 	}
@@ -565,7 +617,7 @@ func (c *cache) evict(agents []diskUse, missing int64, partly bool, alive func()
 
 // tryOther takes the lock of an agent that is to go.
 func (c *cache) tryOther(agent string) (lock int, ok bool) {
-	dir, err := unix.Openat(c.fd, agent, openDir, 0)
+	dir, err := openBelowCache(c.fd, agent)
 	if err != nil {
 		return -1, false
 	}
@@ -836,6 +888,7 @@ type agentDir struct {
 // agent's: errRemoved.
 func (a *agentDir) changing(alive func(), do func() error) error {
 	return a.c.locked(alive, func() error {
+		setBack(a.fd)
 		if !isAt(a.lock, a.c.fd, a.c.head.Agent+"/"+lockName) {
 			return errRemoved
 		}
@@ -973,6 +1026,7 @@ func refused(err error) error {
 }
 
 func (a *agentDir) read(name string) ([]byte, error) {
+	setBack(a.fd)
 	fd, err := unix.Openat(a.fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	switch err {
 	case nil:
@@ -1001,6 +1055,7 @@ func (a *agentDir) read(name string) ([]byte, error) {
 }
 
 func (a *agentDir) names() ([]string, error) {
+	setBack(a.fd)
 	names, err := namesIn(a.fd)
 	if errors.Is(err, unix.ENOENT) {
 		return nil, errRemoved

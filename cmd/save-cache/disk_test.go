@@ -564,6 +564,187 @@ func TestFolderThatIsALinkOrNotOursIsRefused(t *testing.T) {
 	})
 }
 
+// wrongModes are modes that the program never gives a folder.
+var wrongModes = []os.FileMode{0, 0o300, 0o400, 0o500, 0o777}
+
+// setMode gives a folder a mode for the test, and lets it be removed after it.
+func setMode(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	must(t, os.Chmod(path, mode))
+	t.Cleanup(func() { os.Chmod(path, 0o700) })
+}
+
+func wantMode(t *testing.T, path string, mode os.FileMode) {
+	t.Helper()
+	if st, err := os.Lstat(path); err != nil || st.Mode().Perm() != mode {
+		t.Fatal(path, st.Mode(), err)
+	}
+}
+
+// Whoever may not look into the cache may still be able to change the mode of a
+// folder. That costs nobody the cache.
+func TestFolderWithAnotherModeIsPutBack(t *testing.T) {
+	half := "x-" + agentNo(7)
+	for _, below := range []string{"..", ".", testAgent, agentNo(1), half} {
+		for _, mode := range wrongModes {
+			setup := func(t *testing.T) (dir, folder string) {
+				dir = testCacheDir(t)
+				keepPacks(t, dir, testAgent, 1, 1)
+				keepPacks(t, dir, agentNo(1), 1, 2)
+				must(t, os.Mkdir(filepath.Join(dir, half), 0o700))
+				must(t, os.WriteFile(filepath.Join(dir, half, packName()), nil, 0o600))
+				folder = filepath.Join(dir, below)
+				setMode(t, folder, mode)
+				return dir, folder
+			}
+			t.Run(fmt.Sprintf("%s %o", below, mode), func(t *testing.T) {
+				dir, folder := setup(t)
+				c := mustOpen(t, dir, diskHead(testAgent))
+				use, err := c.makeRoom(nobody)
+				if err != nil || use.Agents != 2 {
+					t.Fatal(use, err)
+				}
+				a := mustLock(t, c)
+				if names, err := a.names(); err != nil || len(names) != 1 {
+					t.Fatal(names, err)
+				}
+				must(t, a.put(packName(), []byte("new"), nobody))
+				if below == half {
+					if _, err := os.Lstat(folder); !errors.Is(err, fs.ErrNotExist) {
+						t.Fatal(err)
+					}
+				} else {
+					wantMode(t, folder, 0o700)
+				}
+			})
+			t.Run(fmt.Sprintf("%s %o, removed", below, mode), func(t *testing.T) {
+				dir, _ := setup(t)
+				h := diskHead(testAgent)
+				h.Living = []string{testAgent}
+				makeRoom(t, dir, h)
+				if got := agentsIn(t, dir); !slices.Equal(got, []string{testAgent}) {
+					t.Fatal(got)
+				}
+			})
+			t.Run(fmt.Sprintf("%s %o, deleted", below, mode), func(t *testing.T) {
+				dir, _ := setup(t)
+				must(t, deleteCache(dir))
+				if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal(err)
+				}
+			})
+		}
+	}
+}
+
+func TestFolderWhoseModeChangesInASessionIsPutBack(t *testing.T) {
+	for _, below := range []string{".", testAgent} {
+		for _, mode := range wrongModes {
+			for what, do := range map[string]func(*cache, *agentDir) error{
+				"read":     func(_ *cache, a *agentDir) error { _, err := a.read("index"); return err },
+				"names":    func(_ *cache, a *agentDir) error { _, err := a.names(); return err },
+				"taken":    func(_ *cache, a *agentDir) error { _, err := a.taken(); return err },
+				"put":      func(_ *cache, a *agentDir) error { return a.put(packName(), []byte("new"), nobody) },
+				"remove":   func(_ *cache, a *agentDir) error { return a.remove("index", nobody) },
+				"markUsed": func(_ *cache, a *agentDir) error { return a.markUsed(nobody) },
+				"clear":    func(_ *cache, a *agentDir) error { return a.clear(nobody) },
+				"use":      func(c *cache, _ *agentDir) error { _, err := c.use(nobody); return err },
+			} {
+				t.Run(fmt.Sprintf("%s %o %s", below, mode, what), func(t *testing.T) {
+					dir := testCacheDir(t)
+					c := mustOpen(t, dir, diskHead(testAgent))
+					a := mustLock(t, c)
+					must(t, a.put("index", []byte("old"), nobody))
+					setMode(t, filepath.Join(dir, below), mode)
+					must(t, do(c, a))
+				})
+			}
+		}
+	}
+}
+
+func TestModeOfWhatIsNotTheProgramsStays(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens every folder")
+	}
+	code := func(t *testing.T, err error, want string) {
+		t.Helper()
+		var f *failure
+		if !errors.As(err, &f) || f.Code != want {
+			t.Fatal(err)
+		}
+	}
+	session := func(dir string) error {
+		c, err := openCache(dir, diskHead(testAgent))
+		if err != nil {
+			return err
+		}
+		defer c.close()
+		a, err := c.lockAgent(0, nobody)
+		if err == nil {
+			a.close()
+		}
+		return err
+	}
+	for _, below := range []string{"..", ".", testAgent} {
+		t.Run(below+" is a link", func(t *testing.T) {
+			dir, real := testCacheDir(t), t.TempDir()
+			link := filepath.Join(dir, below)
+			must(t, os.MkdirAll(filepath.Dir(link), 0o700))
+			must(t, os.Symlink(real, link))
+			setMode(t, real, 0)
+			code(t, session(dir), "not-ours")
+			wantMode(t, real, 0)
+		})
+		t.Run(below+" is somebody else's", func(t *testing.T) {
+			dir := testCacheDir(t)
+			keepPacks(t, dir, testAgent, 1, 1)
+			folder := filepath.Join(dir, below)
+			var other unix.Stat_t
+			must(t, unix.Stat(folder, &other))
+			setMode(t, folder, 0)
+			// the test can make no folder of another owner: this one passes for it
+			swap(t, &ownerOf, func(st *unix.Stat_t) int {
+				if st.Ino == other.Ino {
+					return os.Geteuid() + 1
+				}
+				return int(st.Uid)
+			})
+			code(t, session(dir), "not-ours")
+			wantMode(t, folder, 0)
+		})
+	}
+	t.Run("another agent is a link", func(t *testing.T) {
+		dir, real := testCacheDir(t), t.TempDir()
+		c := mustOpen(t, dir, diskHead(testAgent))
+		must(t, os.Symlink(real, filepath.Join(dir, agentNo(1))))
+		setMode(t, real, 0)
+		if _, err := c.makeRoom(nobody); err != nil {
+			t.Fatal(err)
+		}
+		wantMode(t, real, 0)
+	})
+	t.Run("another agent is somebody else's", func(t *testing.T) {
+		dir := testCacheDir(t)
+		keepPacks(t, dir, agentNo(1), 1, 1)
+		c := mustOpen(t, dir, diskHead(testAgent))
+		folder := filepath.Join(dir, agentNo(1))
+		setMode(t, folder, 0)
+		swap(t, &ownerOf, func(*unix.Stat_t) int { return os.Geteuid() + 1 })
+		_, err := c.makeRoom(nobody)
+		code(t, err, "io")
+		wantMode(t, folder, 0)
+	})
+	t.Run("the account's cache folder", func(t *testing.T) {
+		dir := testCacheDir(t)
+		keepPacks(t, dir, testAgent, 1, 1)
+		accounts := filepath.Dir(filepath.Dir(dir))
+		setMode(t, accounts, 0)
+		code(t, session(dir), "io")
+		wantMode(t, accounts, 0)
+	})
+}
+
 func TestStoredLinkIsNotFollowed(t *testing.T) {
 	dir := testCacheDir(t)
 	a := mustLock(t, mustOpen(t, dir, diskHead(testAgent)))
