@@ -1035,6 +1035,80 @@ func TestFoldersAndLinksComeByTheirPaths(t *testing.T) {
 	}
 }
 
+// A further name of a link comes with the links, in its own folder; the name
+// that comes first is the link, whichever it is in the list.
+func TestFurtherNamesOfALinkComeWithTheLinks(t *testing.T) {
+	l := listOf().dir(".").dir("m").link("m/link", "../../out").dir("a").hard("a/again", "m/link").dir("z").hard("z/again", "m/link").
+		file("f", "").hard("a/f", "f")
+	l.list[4].Mtime = 5
+	var got []string
+	for _, m := range membersOf(t, layAll(t, l, map[Sum]string{sumOf(""): ""})) {
+		got = append(got, fmt.Sprintf("%c %s %s", m.Kind, m.Path, m.Target))
+		if m.Path == "./a/again" && (m.Mtime != 5 || m.Mode != 0o644) {
+			t.Errorf("not its own values: %+v", m)
+		}
+	}
+	want := []string{"d ./ ", "d ./a/ ", "l ./a/again ../../out", "d ./m/ ", "h ./m/link ./a/again", "d ./z/ ",
+		"h ./z/again ./a/again", "f ./f ", "h ./a/f ./f", "d ./ ", "d ./a/ ", "d ./m/ ", "d ./z/ "}
+	if !slices.Equal(got, want) {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
+// GNU tar makes a link that leads out only at its end, and so each further name
+// of it: that has to work in a folder that is read-only by then.
+func TestLinkWithASecondNameInAnotherFolderIsUnpacked(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("nothing is read-only for this user")
+	}
+	for tarName, command := range map[string][]string{"GNU": {"tar", "-xpzf", "-"}, "BusyBox": {"busybox", "tar", "-xpzf", "-"}} {
+		t.Run(tarName, func(t *testing.T) {
+			if _, err := exec.LookPath(command[0]); err != nil {
+				t.Skip(command[0], "isn't here")
+			}
+			for _, names := range [][2]string{{"a", "z"}, {"z", "a"}} {
+				for _, target := range []string{"/nowhere/at/all", "../../out", "file"} {
+					for _, mode := range []uint32{0o555, 0o755} {
+						what := fmt.Sprintf("%s first, to %s, %o", names[0], target, mode)
+						first, second := names[0]+"/link", names[1]+"/again"
+						l := listOf().dir(".").dir(names[0]).link(first, target).dir("m").file("m/file", "file").
+							dir(names[1]).hard(second, first)
+						for i := range l.list {
+							l.list[i].Mtime = 1_500_000_000 + int64(i)
+						}
+						l.list[1].Mode, l.list[5].Mode = mode, mode
+						l.list[6].Mtime = l.list[2].Mtime // one inode
+						dir := t.TempDir()
+						t.Cleanup(func() { (&changing{}).writable(dir) })
+						c := exec.Command(command[0], command[1:]...)
+						c.Dir, c.Stdin = dir, bytes.NewReader(layAll(t, l, map[Sum]string{sumOf("file"): "file"}))
+						if out, err := c.CombinedOutput(); err != nil {
+							t.Errorf("%s: %v: %s", what, err, out)
+							continue
+						}
+						one, err := os.Lstat(filepath.Join(dir, first))
+						must(t, err)
+						two, err := os.Lstat(filepath.Join(dir, second))
+						must(t, err)
+						if to, err := os.Readlink(filepath.Join(dir, second)); err != nil || to != target || !os.SameFile(one, two) {
+							t.Errorf("%s: %q %v, the same: %v", what, to, err, os.SameFile(one, two))
+						}
+						for _, at := range []int{0, 1, 3, 5} {
+							e := l.list[at]
+							st, err := os.Lstat(filepath.Join(dir, e.Path))
+							must(t, err)
+							// where BusyBox unpacks, the host sets the folders right itself
+							if tarName == "GNU" && (st.Mode().Perm() != os.FileMode(e.Mode) || st.ModTime().Unix() != e.Mtime) {
+								t.Errorf("%s: %s is %v %v", what, e.Path, st.Mode(), st.ModTime().Unix())
+							}
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
 // A part of single paths has no "." in its list, and its names then no "./".
 func TestNamesAreBareWithoutTheFolderItself(t *testing.T) {
 	l := listOf().dir("d").file("d/a", "x").link("l", "x").hard("h", "d/a")
