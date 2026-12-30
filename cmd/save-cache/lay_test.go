@@ -551,7 +551,7 @@ func (s slowRoom) Finish(alive func()) (Use, error) {
 	return s.memStore.Finish(alive)
 }
 
-func TestSignsOfLifeWhileRoomIsMade(t *testing.T) {
+func TestLaySaysItLivesWhileRoomIsMade(t *testing.T) {
 	old := lineEvery
 	lineEvery = 0
 	t.Cleanup(func() { lineEvery = old })
