@@ -28,7 +28,7 @@ func diskHead(agent string) Head {
 	return Head{Agent: agent, Limit: -1, Most: -1, Size: 1, SpareOwn: true}
 }
 
-func mustOpen(t *testing.T, dir string, h Head) *cache {
+func mustOpen(t testing.TB, dir string, h Head) *cache {
 	t.Helper()
 	c, err := openCache(dir, h)
 	if err != nil {
@@ -38,7 +38,7 @@ func mustOpen(t *testing.T, dir string, h Head) *cache {
 	return c
 }
 
-func mustLock(t *testing.T, c *cache) *agentDir {
+func mustLock(t testing.TB, c *cache) *agentDir {
 	t.Helper()
 	a, err := c.lockAgent(0, nobody)
 	if err != nil {

@@ -357,7 +357,7 @@ func testHead() map[string]any {
 }
 
 // testCacheDir is a cache folder of the test's own; it isn't made yet.
-func testCacheDir(t *testing.T) string {
+func testCacheDir(t testing.TB) string {
 	return filepath.Join(t.TempDir(), "optio-save-cache", testCache)
 }
 

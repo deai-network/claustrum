@@ -21,7 +21,7 @@ import (
 const testToken = "the-token-of-this-session"
 
 // shortDir is a folder with a short path: a socket's path is limited.
-func shortDir(t *testing.T) string {
+func shortDir(t testing.TB) string {
 	const base = "/tmp/optio-f17a5f31/t"
 	if err := os.MkdirAll(base, 0o700); err != nil {
 		t.Fatal(err)
