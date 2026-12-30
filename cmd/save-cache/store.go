@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"io"
+	"time"
 )
 
 // Sum is the SHA-256 of a file's contents: the only name the cache knows them
@@ -59,5 +60,67 @@ func nobody() {}
 // openStore is the store on the disk: it opens the cache at dir, makes room by
 // the head, and locks the head's agent (a failure "busy" when another has it).
 func openStore(dir string, h Head, alive func()) (Store, error) {
-	return nil, errNotBuilt
+	d, err := storeDisk(dir, h, alive)
+	if err != nil {
+		return nil, err
+	}
+	s, err := d.open(h)
+	if err != nil {
+		d.close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// agentWait is how long a session waits for another one to let the agent's
+// lock go. It is short: going on without the cache costs time only.
+var agentWait = 2 * time.Second
+
+// agentStore is what the store needs of the disk.
+type agentStore struct {
+	files agentFiles // of the agent, whose lock is held
+	cache string     // the cache's name
+	room  Use        // what making room said: whether the agent is to be kept
+	use   func() (Use, error)
+	close func()
+}
+
+// storeDisk opens the disk under openStore; tests put memFiles here.
+var storeDisk = func(dir string, h Head, alive func()) (*agentStore, error) {
+	c, err := openCache(dir, h)
+	if err != nil {
+		return nil, err
+	}
+	room, err := c.makeRoom(alive)
+	if err != nil {
+		return nil, err
+	}
+	a, err := c.lockAgent(agentWait)
+	if err != nil {
+		return nil, err
+	}
+	return &agentStore{files: a, cache: c.name(), room: room, use: c.use, close: a.close}, nil
+}
+
+// open makes the store of the head's agent on this disk.
+func (d *agentStore) open(h Head) (*packStore, error) {
+	// larger than the whole cache: nothing of it stays
+	if d.room.Why == "too-large" {
+		if err := d.files.clear(); err != nil {
+			return nil, err
+		}
+	}
+	s, err := newStore(d.files, d.cache, h.Agent, h.Key, h.Size)
+	if err != nil {
+		return nil, err
+	}
+	s.disk = d
+	if !d.room.Kept {
+		s.refuse(d.room.Why)
+	}
+	// also a session that is killed has used the agent
+	if err := d.files.markUsed(); err != nil {
+		return nil, err
+	}
+	return s, nil
 }
