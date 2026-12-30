@@ -663,6 +663,151 @@ func TestFolderWhoseModeChangesInASessionIsPutBack(t *testing.T) {
 	}
 }
 
+func TestFileWithAnotherModeIsPutBack(t *testing.T) {
+	pack := packName()
+	setup := func(t *testing.T) string {
+		dir := testCacheDir(t)
+		for _, agent := range []string{testAgent, agentNo(1)} {
+			a := mustLock(t, mustOpen(t, dir, diskHead(agent)))
+			must(t, a.put("index", []byte("old index"), nobody))
+			must(t, a.put(pack, []byte("old pack"), nobody))
+			a.close()
+		}
+		return dir
+	}
+	// everything that opens a file by its name
+	work := func(c *cache, a *agentDir) error {
+		for name, want := range map[string]string{"index": "old index", pack: "old pack"} {
+			if b, err := a.read(name); err != nil || string(b) != want {
+				return fmt.Errorf("%s: %q %w", name, b, err)
+			}
+		}
+		if err := a.markUsed(nobody); err != nil {
+			return err
+		}
+		if err := a.put("index", []byte("new"), nobody); err != nil {
+			return err
+		}
+		_, err := c.use(nobody)
+		return err
+	}
+	for _, file := range []string{"lock", testAgent + "/lock", testAgent + "/used", testAgent + "/index", testAgent + "/" + pack} {
+		for _, mode := range []os.FileMode{0, 0o400} {
+			t.Run(fmt.Sprintf("%s %o", file, mode), func(t *testing.T) {
+				dir := setup(t)
+				must(t, os.Chmod(filepath.Join(dir, file), mode))
+				c := mustOpen(t, dir, diskHead(testAgent))
+				if _, err := c.makeRoom(nobody); err != nil {
+					t.Fatal(err)
+				}
+				must(t, work(c, mustLock(t, c)))
+				// what could be read as it was needed nothing
+				if !(mode == 0o400 && filepath.Base(file) == pack) {
+					wantMode(t, filepath.Join(dir, file), 0o600)
+				}
+			})
+			t.Run(fmt.Sprintf("%s %o in a session", file, mode), func(t *testing.T) {
+				dir := setup(t)
+				c := mustOpen(t, dir, diskHead(testAgent))
+				a := mustLock(t, c)
+				must(t, os.Chmod(filepath.Join(dir, file), mode))
+				must(t, work(c, a))
+			})
+			t.Run(fmt.Sprintf("%s %o, deleted", file, mode), func(t *testing.T) {
+				dir := setup(t)
+				must(t, os.Chmod(filepath.Join(dir, file), mode))
+				must(t, deleteCache(dir))
+			})
+		}
+	}
+	t.Run("another agent's lock 0, removed", func(t *testing.T) {
+		dir := setup(t)
+		must(t, os.Chmod(filepath.Join(dir, agentNo(1), "lock"), 0))
+		h := diskHead(testAgent)
+		h.Living = []string{testAgent}
+		makeRoom(t, dir, h)
+		if got := agentsIn(t, dir); !slices.Equal(got, []string{testAgent}) {
+			t.Fatal(got)
+		}
+	})
+}
+
+// What isn't a plain file of the account's own with one name keeps its mode,
+// and the answer is what it was.
+func TestModeOfAFileThatIsNotTheProgramsStays(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root opens every file")
+	}
+	outside := func(t *testing.T) string {
+		path := filepath.Join(t.TempDir(), "x")
+		must(t, os.WriteFile(path, []byte("other"), 0o600))
+		must(t, os.Chmod(path, 0))
+		return path
+	}
+	for what, put := range map[string]func(t *testing.T, path string) (stays string){
+		"a link": func(t *testing.T, path string) string {
+			other := outside(t)
+			must(t, os.Symlink(other, path))
+			return other
+		},
+		"a file with two names": func(t *testing.T, path string) string {
+			other := outside(t)
+			must(t, os.Link(other, path))
+			return other
+		},
+		"a folder": func(t *testing.T, path string) string {
+			must(t, os.Mkdir(path, 0o700))
+			setMode(t, path, 0)
+			return path
+		},
+		"a pipe": func(t *testing.T, path string) string {
+			must(t, unix.Mkfifo(path, 0))
+			return path
+		},
+		"somebody else's": func(t *testing.T, path string) string {
+			must(t, os.WriteFile(path, nil, 0o600))
+			must(t, os.Chmod(path, 0))
+			var other unix.Stat_t
+			must(t, unix.Stat(path, &other))
+			swap(t, &ownerOf, func(st *unix.Stat_t) int {
+				if st.Ino == other.Ino {
+					return os.Geteuid() + 1
+				}
+				return int(st.Uid)
+			})
+			return path
+		},
+	} {
+		for _, file := range []string{"lock", testAgent + "/lock", testAgent + "/used", testAgent + "/index"} {
+			t.Run(what+" as "+file, func(t *testing.T) {
+				dir := testCacheDir(t)
+				c := mustOpen(t, dir, diskHead(testAgent))
+				a := mustLock(t, c)
+				path := filepath.Join(dir, file)
+				if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					t.Fatal(err)
+				}
+				stays := put(t, path)
+				var err error
+				if file == testAgent+"/index" {
+					_, err = a.read("index")
+				} else {
+					a.close()
+					var again *cache
+					if again, err = openCache(dir, diskHead(testAgent)); err == nil {
+						defer again.close()
+						_, err = again.lockAgent(0, nobody)
+					}
+				}
+				if err == nil {
+					t.Fatal("opened")
+				}
+				wantMode(t, stays, 0)
+			})
+		}
+	}
+}
+
 func TestModeOfWhatIsNotTheProgramsStays(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root opens every folder")

@@ -173,7 +173,7 @@ func openCacheFolder(dir string, create bool) (above, fd int, err error) {
 // told to; closed: with mode 0700, put back when it has another.
 func openOwn(at int, name string, create, closed bool) (int, error) {
 	fd, err := unix.Openat(at, name, openDir, 0)
-	if err == unix.EACCES && closed && unbar(at, name) {
+	if err == unix.EACCES && closed && unbar(at, name, unix.S_IFDIR) {
 		fd, err = unix.Openat(at, name, openDir, 0)
 	}
 	if err == unix.ENOENT && create {
@@ -209,21 +209,29 @@ func openOwn(at int, name string, create, closed bool) (int, error) {
 	return fd, nil
 }
 
-// unbar gives a folder that can't be opened mode 0700, when it is this
-// account's own and no link: whether it did. What it looks at is what it
-// changes, also when another folder is put in its place meanwhile.
-func unbar(at int, name string) bool {
-	fd, err := unix.Openat(at, name, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+// unbar gives what can't be opened the program's own mode, when it is this
+// account's own and of this kind: a folder (S_IFDIR), or a plain file (S_IFREG)
+// that has no other name. It says whether it did. What it looks at is what it
+// changes, also when something else is put in its place meanwhile.
+func unbar(at int, name string, kind uint32) bool {
+	fd, err := unix.Openat(at, name, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return false
 	}
 	defer unix.Close(fd)
 	var st unix.Stat_t
-	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFDIR || ownerOf(&st) != ownUser() {
+	if unix.Fstat(fd, &st) != nil || st.Mode&unix.S_IFMT != kind || ownerOf(&st) != ownUser() {
 		return false
 	}
-	// fchmod takes no descriptor of O_PATH; this name leads to the folder itself
-	return unix.Chmod(fmt.Sprintf("/proc/self/fd/%d", fd), 0o700) == nil
+	mode := uint32(0o700)
+	if kind == unix.S_IFREG {
+		if st.Nlink != 1 {
+			return false
+		}
+		mode = 0o600
+	}
+	// fchmod takes no descriptor of O_PATH; this name leads to the same thing
+	return unix.Chmod(fmt.Sprintf("/proc/self/fd/%d", fd), mode) == nil
 }
 
 // setBack gives an open folder of the program mode 0700 again. Whoever may not
@@ -247,7 +255,7 @@ func openBelowCache(dir int, name string) (int, error) {
 	if !isMade(name) {
 		return fd, err
 	}
-	if err == unix.EACCES && unbar(dir, name) {
+	if err == unix.EACCES && unbar(dir, name, unix.S_IFDIR) {
 		fd, err = unix.Openat(dir, name, openDir, 0)
 	}
 	if err == nil {
@@ -256,12 +264,23 @@ func openBelowCache(dir int, name string) (int, error) {
 	return fd, err
 }
 
+// openFile opens a file of the program, no link; one that its mode keeps closed
+// gets mode 0600 again, once.
+func openFile(dir int, name string, flags int) (int, error) {
+	flags |= unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fd, err := unix.Openat(dir, name, flags, 0o600)
+	if err == unix.EACCES && unbar(dir, name, unix.S_IFREG) {
+		fd, err = unix.Openat(dir, name, flags, 0o600)
+	}
+	return fd, err
+}
+
 func openLock(dir int, create bool) (int, error) {
-	flags := unix.O_RDWR | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	flags := unix.O_RDWR
 	if create {
 		flags |= unix.O_CREAT
 	}
-	fd, err := unix.Openat(dir, lockName, flags, 0o600)
+	fd, err := openFile(dir, lockName, flags)
 	if err == unix.ELOOP {
 		err = errNotOurs
 	}
@@ -393,7 +412,7 @@ func (c *cache) tryAgent() (*agentDir, error) {
 }
 
 func makeUsed(dir int) error {
-	fd, err := unix.Openat(dir, usedName, unix.O_WRONLY|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	fd, err := openFile(dir, usedName, unix.O_WRONLY|unix.O_CREAT)
 	if err == nil {
 		unix.Close(fd)
 	}
@@ -1027,7 +1046,7 @@ func refused(err error) error {
 
 func (a *agentDir) read(name string) ([]byte, error) {
 	setBack(a.fd)
-	fd, err := unix.Openat(a.fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	fd, err := openFile(a.fd, name, unix.O_RDONLY|unix.O_NONBLOCK)
 	switch err {
 	case nil:
 	case unix.ENOENT:
