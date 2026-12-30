@@ -15,6 +15,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"slices"
 	"strings"
 )
 
@@ -31,9 +32,10 @@ func (s *packStore) isWritten(sum Sum) bool {
 	return true
 }
 
-func (s *packStore) encodeIndex() ([]byte, error) {
+// encodeIndex gives the index and the packs that it names.
+func (s *packStore) encodeIndex() ([]byte, map[string]bool, error) {
 	var lines []any
-	files := 0
+	files, named := 0, map[string]bool{}
 	for sum := range s.files {
 		if !s.isWritten(sum) {
 			continue
@@ -41,6 +43,7 @@ func (s *packStore) encodeIndex() ([]byte, error) {
 		parts := [][]any{}
 		for _, p := range s.files[sum] {
 			at := s.pieces[p]
+			named[at.pack] = true
 			parts = append(parts, []any{at.pack, at.off, at.n, hex.EncodeToString(p[:])})
 		}
 		lines = append(lines, []any{"f", hex.EncodeToString(sum[:]), parts})
@@ -49,7 +52,7 @@ func (s *packStore) encodeIndex() ([]byte, error) {
 	var out bytes.Buffer
 	z, err := gzip.NewWriterLevel(&out, gzip.BestSpeed)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	enc := json.NewEncoder(z)
 	err = enc.Encode(map[string]int{"v": 1})
@@ -57,14 +60,18 @@ func (s *packStore) encodeIndex() ([]byte, error) {
 		err = errors.Join(err, enc.Encode(line))
 	}
 	err = errors.Join(err, enc.Encode(map[string]int{"files": files}), z.Close())
-	return out.Bytes(), err
+	return out.Bytes(), named, err
 }
 
 // saveIndex writes the index. While it finds no room, the pack that this session
 // wrote last goes; when there is none, the index on the disk stays.
+//
+// On a full disk only packs go that no index on the disk names: they are lost
+// without a new one anyway. Each time twice as many, since others have filled
+// the disk and a single pack is seldom enough.
 func (s *packStore) saveIndex() error {
-	for {
-		plain, err := s.encodeIndex()
+	for going := 1; ; {
+		plain, named, err := s.encodeIndex()
 		if err != nil {
 			return ioFailed("cannot make the index", err)
 		}
@@ -74,19 +81,28 @@ func (s *packStore) saveIndex() error {
 		}
 		err = s.agent.put(indexName, sealed, s.alive)
 		if err == nil {
-			s.dirty = false
+			s.dirty, s.named = false, named
 			return nil
 		}
 		if !errors.Is(err, ErrFull) {
 			return err
 		}
 		s.refused(err)
-		if len(s.session) == 0 {
+		may := slices.Clone(s.session)
+		if errors.Is(err, errDiskFull) {
+			may = slices.DeleteFunc(may, func(name string) bool { return s.named[name] })
+		} else {
+			going = 1
+		}
+		if len(may) == 0 {
 			return nil
 		}
-		if err := s.removePack(s.session[len(s.session)-1]); err != nil {
-			return err
+		for _, name := range may[max(0, len(may)-going):] {
+			if err := s.removePack(name); err != nil {
+				return err
+			}
 		}
+		going *= 2
 	}
 }
 

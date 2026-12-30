@@ -577,3 +577,83 @@ func TestStoreLeavesNothingOpen(t *testing.T) {
 		t.Errorf("the end of the store leaves %d open", n-before)
 	}
 }
+
+// A disk that is full from some moment on, for whatever is written.
+type fillingFiles struct {
+	*memFiles
+	isFull error // nil: there is room
+	tries  int
+}
+
+func (f *fillingFiles) put(name string, data []byte, alive func()) error {
+	if f.isFull != nil {
+		f.tries++
+		return f.isFull
+	}
+	return f.memFiles.put(name, data, alive)
+}
+
+// The disk fills up before the last index: what an index on the disk names
+// stays, and only what no index names goes.
+func TestFullDiskKeepsWhatAnIndexNames(t *testing.T) {
+	swap(t, &indexEvery, 4)
+	files := &fillingFiles{memFiles: newMemFiles()}
+	s := testStore(t, files, 1<<30)
+	b := noise(1, packSize)
+	var sums []Sum
+	for i := range 14 {
+		b[0] = byte(i)
+		sums = append(sums, write(t, s, b))
+	}
+	if err := s.wait(); err != nil {
+		t.Fatal(err)
+	}
+	files.isFull = errDiskFull
+	if use := finish(t, s); use.Kept || use.Why != "disk-full" {
+		t.Fatal(use)
+	}
+	// 14 packs, the last index after 12 of them; a file is named once it is whole
+	s = testStore(t, files, 1<<30)
+	there, _ := s.Have(sums)
+	n := 0
+	for i, is := range there {
+		if is {
+			n++
+			b[0] = byte(i)
+			wantRead(t, s, sums[i], b)
+		}
+	}
+	if n < 11 || n > 12 {
+		t.Error("there are", n, "files")
+	}
+	if names, _ := files.names(); len(names) != n+1 {
+		t.Error("files:", len(names))
+	}
+	if files.tries > 5 {
+		t.Error("tries:", files.tries)
+	}
+}
+
+// With no index yet, only as much goes as the index needs.
+func TestFullDiskTakesLittleForTheFirstIndex(t *testing.T) {
+	files := newCountedFiles()
+	files.full = errDiskFull
+	s := testStore(t, files, 1<<30)
+	b := noise(1, packSize)
+	for i := range 10 {
+		b[0] = byte(i)
+		write(t, s, b)
+	}
+	if err := s.wait(); err != nil {
+		t.Fatal(err)
+	}
+	_, size := files.packs()
+	files.limit = int64(size) + 10
+	finish(t, s)
+	if packs, _ := files.packs(); len(packs) != 9 {
+		t.Error("packs:", len(packs))
+	}
+	if names, _ := files.names(); !slices.Contains(names, indexName) {
+		t.Error("no index")
+	}
+}

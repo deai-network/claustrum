@@ -65,8 +65,9 @@ type packStore struct {
 
 	cur     []byte // the pack that short pieces go into
 	curName string
-	pending []packing // in the order in which they are written
-	session []string  // written by this session, the last one last
+	pending []packing       // in the order in which they are written
+	session []string        // written by this session, the last one last
+	named   map[string]bool // the packs that the last index of this session names
 	written int
 	dirty   bool   // the index on the disk is not what the store has
 	why     string // if not "": nothing new is written
@@ -85,7 +86,7 @@ func newStore(files agentFiles, cache, agent string, key []byte, size int64) (*p
 
 func (s *packStore) forgetAll() {
 	s.files, s.pieces, s.packs = map[Sum][]Sum{}, map[Sum]loc{}, map[string]bool{}
-	s.cur, s.curName, s.session, s.opened, s.dirty = nil, "", nil, nil, false
+	s.cur, s.curName, s.session, s.named, s.opened, s.dirty = nil, "", nil, nil, nil, false
 }
 
 // refuse: from here on nothing new is written; what is there stays.
