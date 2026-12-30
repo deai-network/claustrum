@@ -321,6 +321,13 @@ a folder of this account and no link, or `start` fails with `dir-refused`. Where
 the gate would remove it or make it anew (`start` without `--keep`, `stop`,
 `end`), it is emptied and stays.
 
+### A third program: `save-cache`
+
+`cmd/save-cache` keeps the contents of saved files, encrypted with a key that
+comes on standard input, in a cache folder of the account
+(`…/optio-save-cache/<32 hex>`), and writes a save's archive from what it has and
+what it is given. `make save-cache` builds it.
+
 ## Build
 
     make build      # static binary for the host
