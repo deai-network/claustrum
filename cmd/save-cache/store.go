@@ -47,9 +47,9 @@ type Store interface {
 	// return before r is read to its end; a caller that needs the rest of r
 	// reads it itself.
 	Write(sum Sum, size int64, alive func(), r io.Reader) error
-	// Drop removes everything of this agent that keep doesn't name. anew: when
-	// what stays has too many dead parts, all of it may go, since the caller can
-	// write all of keep again.
+	// Drop removes everything of this agent that keep doesn't name, and all of it
+	// when what stays has too many dead parts. anew: the caller can write all of
+	// keep again; if not, more of them are too many.
 	Drop(keep []Sum, anew bool, alive func()) error
 	// Finish ends the session with the store: nothing is called after it. Kept
 	// and Why of its Use are the store's (the numbers are cache.use's).
@@ -118,7 +118,7 @@ func (d *agentStore) open(h Head, alive func()) (*packStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.disk = d
+	s.disk, s.share = d, h.share()
 	if !d.room.Kept {
 		s.refuse(d.room.Why)
 	}

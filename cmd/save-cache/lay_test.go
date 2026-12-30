@@ -721,6 +721,11 @@ func TestCacheThatFailsMidwayCostsNoLaying(t *testing.T) {
 		if end := lastEnd(t, back); end.Kept || end.Why != "failed" || end.Used != want.used && at != "read" || end.Thrown != 0 {
 			t.Errorf("%s: %+v", at, end)
 		}
+		// numbers only where somebody counted
+		if counted := strings.Contains(back, `"used"`) && strings.Contains(back, `"agents"`); counted != (at != "finish") ||
+			!strings.Contains(back, `"kept":false`) {
+			t.Errorf("%s: %s", at, back)
+		}
 		wantArchive(t, at, []byte(out), l.list)
 	}
 	// before anything was asked for, or with half a file written, it is a failure

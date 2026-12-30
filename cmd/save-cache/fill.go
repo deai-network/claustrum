@@ -51,7 +51,8 @@ func runFill(r *run, h Head) error {
 	if err != nil {
 		return err
 	}
-	// contents that only a member that sleeps has can't be read again
+	// contents that only a member that sleeps has can't be read again: they are
+	// spared for longer
 	var asleep []Sum
 	for _, sum := range named {
 		if !awake[sum] {

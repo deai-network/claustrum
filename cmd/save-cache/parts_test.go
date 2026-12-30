@@ -264,8 +264,8 @@ func TestLayGoesOnWithoutTheCache(t *testing.T) {
 	}
 }
 
-// Too many dead parts: the contents are filled anew, unless a member that sleeps
-// has some there, which nobody can read again.
+// Too many dead parts: the contents are filled anew, a little later when a member
+// that sleeps has some there, which nobody can read again.
 func TestFillingAnewSparesTheSleepingMember(t *testing.T) {
 	smallFloor(t, 0)
 	for _, door := range []bool{false, true} {
@@ -276,8 +276,8 @@ func TestFillingAnewSparesTheSleepingMember(t *testing.T) {
 			awake := func(from uint64) *listBuilder {
 				l := listOf()
 				for i := range uint64(10) {
-					// the first stays and shares its pack with what doesn't
-					b := string(noise(from*min(i, 1)+i, 300_000))
+					// only the last one is rewritten, so there is room for it
+					b := string(noise(from*(i/9)+i, 300_000))
 					put(t, filepath.Join(folder, "awake", fmt.Sprint(i)), b)
 					l.file(fmt.Sprint(i), b)
 				}
@@ -287,7 +287,7 @@ func TestFillingAnewSparesTheSleepingMember(t *testing.T) {
 			fill := func(at any, l *listBuilder) fillEnd {
 				t.Helper()
 				head := testHead()
-				head["size"] = 2_500_000 // less than they take: a quarter more is too much
+				head["size"] = 2_500_000 // they take 3.3 MB: above a quarter more, below 3/8
 				args := []string{"--cache", dir}
 				if door {
 					k := keepOn(t, dir, map[string]any{"size": 2_500_000})
@@ -398,5 +398,52 @@ func TestEachWaitForALockSaysItIsAlive(t *testing.T) {
 	session("too large", large, func(Store) {})
 	if refused < 30 {
 		t.Error("refused", refused)
+	}
+}
+
+// A crew whose member sleeps for good, and one agent alone: half of the small
+// files are rewritten each round, so each pack keeps something that lives and
+// dead parts pile up. They never keep new contents out.
+func TestDeadPartsNeverKeepNewContentsOut(t *testing.T) {
+	// the bounds for 28 MB of files, all by half
+	smallFloor(t, 32<<20)
+	for _, sleeps := range []bool{true, false} {
+		dir, folder := testCacheDir(t), t.TempDir()
+		sleeping := string(noise(1<<23, 25_000))
+		put(t, filepath.Join(folder, "asleep", "f"), sleeping)
+		rng := rand.New(rand.NewPCG(1, 1))
+		files := make([]string, 1500)
+		anew := 0
+		for round := range 14 {
+			l := listOf()
+			size := int64(len(sleeping))
+			for i := range files {
+				if round == 0 || rng.IntN(2) == 0 {
+					files[i] = string(noise(uint64(i+len(files)*round), 9500))
+					put(t, filepath.Join(folder, "awake", fmt.Sprint(i)), files[i])
+				}
+				l.file(fmt.Sprint(i), files[i])
+				size += int64(len(files[i]))
+			}
+			h := testHead()
+			h["size"] = size
+			h["parts"] = []map[string]any{{"at": "awake"}, {"at": "asleep"}}
+			if sleeps && round > 0 {
+				h["parts"] = []map[string]any{{"at": "awake"}, {"at": nil}}
+			}
+			in := newInput().head(h).list(l.gz()).list(listOf().file("f", sleeping).gz())
+			code, out, _ := runCmd(in, "fill", "--folder", folder, "--cache", dir)
+			var line struct{ End fillEnd }
+			must(t, json.Unmarshal([]byte(out), &line))
+			if code != exitDone || !line.End.Kept {
+				t.Errorf("sleeps %v, round %d: %s", sleeps, round, out)
+			}
+			if round > 0 && line.End.ReadBytes > size*9/10 {
+				anew++
+			}
+		}
+		if anew == 0 || anew > 4 {
+			t.Errorf("sleeps %v: filled anew %d times", sleeps, anew)
+		}
 	}
 }

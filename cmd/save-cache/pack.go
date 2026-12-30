@@ -25,7 +25,7 @@ const (
 var indexEvery = 64
 
 // deadFloor: an agent's packs may be size + size/4 + deadFloor, dead parts
-// included, before its contents are filled anew.
+// included, before its contents are filled anew; see tooDead, and Head.share.
 var deadFloor int64 = 64 << 20
 
 // loc is where a piece lies: in which pack, and where in it once unpacked.
@@ -58,6 +58,7 @@ type packStore struct {
 	owner  string // the agent's 32 hex digits
 	key    []byte
 	size   int64 // what the agent's contents take, as the engine knows it
+	share  int64 // what they may take, dead parts included
 	files  map[Sum][]Sum
 	pieces map[Sum]loc
 	packs  map[string]bool // those that are written
@@ -76,7 +77,8 @@ type packStore struct {
 
 // newStore reads the index and removes what it doesn't name.
 func newStore(files agentFiles, cache, agent string, key []byte, size int64, alive func()) (*packStore, error) {
-	s := &packStore{agent: files, cache: cache, owner: agent, key: key, size: size, alive: alive}
+	s := &packStore{agent: files, cache: cache, owner: agent, key: key, size: size, alive: alive,
+		share: Head{Size: size, Limit: -1}.share()}
 	s.forgetAll()
 	if err := s.load(); err != nil {
 		return nil, err
@@ -421,6 +423,37 @@ func (s *packStore) Read(sum Sum, alive func(), w io.Writer) error {
 	return nil
 }
 
+// tooDead says whether the packs, which take so much, have too many dead parts:
+// more than a quarter of size above it, or 3/8 when not all can be read again;
+// or so many that what is still to come wouldn't fit below the cap.
+//
+// What lives in a pack is estimated: of its contents up to the last living piece,
+// the part that lives. So a pack that packs very unevenly can deceive it.
+func (s *packStore) tooDead(taken int64, again bool) bool {
+	most := s.size / 4
+	if !again {
+		most = s.size/2 - s.size/8
+	}
+	if over := taken - deadFloor; over > s.size && over-s.size > most {
+		return true
+	}
+	var living, all float64
+	ends := map[string]int{}
+	for _, at := range s.pieces {
+		living += float64(at.n)
+		ends[at.pack] = max(ends[at.pack], at.off+at.n)
+	}
+	for _, end := range ends {
+		all += float64(end)
+	}
+	if all == 0 {
+		return false
+	}
+	lives := int64(float64(taken) * living / all)
+	over := taken + max(0, s.size-lives) - s.share
+	return over > 0 && over <= taken-lives // else beginning anew doesn't help
+}
+
 func (s *packStore) Drop(keep []Sum, anew bool, alive func()) error {
 	s.alive = alive
 	if err := s.flush(); err != nil {
@@ -452,12 +485,12 @@ func (s *packStore) Drop(keep []Sum, anew bool, alive func()) error {
 		}
 	}
 	// too much of it dead: all of it goes, and is filled anew. Not where nothing
-	// new may be written, or where not all of it can be read again.
+	// new may be written.
 	taken, err := s.agent.taken()
 	if err != nil {
 		return err
 	}
-	if anew && s.why == "" && taken-deadFloor > s.size && taken-deadFloor-s.size > s.size/4 {
+	if s.why == "" && s.tooDead(taken, anew) {
 		if err := s.agent.clear(alive); err != nil {
 			return err
 		}

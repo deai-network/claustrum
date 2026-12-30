@@ -596,7 +596,7 @@ func (h Head) verdict() string {
 func (h Head) share() int64 {
 	share := int64(math.MaxInt64)
 	if h.Size < math.MaxInt64/2 {
-		share = h.Size + h.Size/2 + 64<<20
+		share = h.Size + h.Size/2 + deadFloor
 	}
 	if h.Limit >= 0 {
 		share = min(share, h.Limit)

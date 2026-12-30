@@ -97,7 +97,8 @@ What was given is put into the cache as it passes. When the cache itself fails a
 program has begun with the list's files (it was deleted, its lock is held for too long, the
 disk gives an error), `lay` doesn't use it any more: the engine is asked for what the cache
 would have given, and the end says `kept` false, `why` `failed`. When the last bookkeeping
-failed, `used` and `agents` are 0: nothing was counted. The codes `io` and `busy` are for a
+failed, nobody counted what the cache takes: `used` and `agents` are missing in that line, and
+whoever notes them keeps the numbers from before. The codes `io` and `busy` are for a
 cache that fails before that. A `delete` never waits for a `lay` and never says `busy`; a `lay`
 that runs beside it goes on without the cache in this way.
 
@@ -129,7 +130,7 @@ with the token is served at a time.
 | `Q`: up to 8,192 checksums | `q`: a byte each, 1 there, 0 not |
 | `R`: a checksum | `C`… `c`: the contents; or `x`: gone or damaged, always before the first `C` |
 | `W`: checksum, size in 8 bytes; then `C`… `c` | `k` kept, `f` no room, `w` not what the checksum says |
-| `N`: up to 8,192 checksums to keep, repeated, at most 2,000,000 in all; then `D`: what wasn't named goes. `D` is empty, or has one byte 1: what stays can't all be read again, so nothing is begun anew | `d` |
+| `N`: up to 8,192 checksums to keep, repeated, at most 2,000,000 in all; then `D`: what wasn't named goes. `D` is empty, or has one byte 1: what stays can't all be read again, so it is begun anew later (see "The limit") | `d` |
 | `F`: the end | `e`: `used`, `agents`, `kept`, `why` as JSON |
 
 Before any answer `s`, empty, may come any number of times: still at work. After a
@@ -200,9 +201,14 @@ was last used, and the sizes and times of its packs.
   what is there stays as far as it fits, nothing new is written, `no-room`. In neither
   case does another agent go for it.
 - One agent takes at most `size` + `size`/2 + 64 MiB, never more than `limit`.
-- When after a drop its packs are above `size` + `size`/4 + 64 MiB, dead parts included,
-  its contents are removed and filled anew; not when a part with `at` null names some that
-  are there, since those can't be read again.
+- When after a drop its packs have too many dead parts, its contents are removed and filled
+  anew. Too many are: packs above `size` + `size`/4 + 64 MiB; or, when a part with `at` null
+  names some that are there and so can't be read again, above `size` + 3/8 `size` + 64 MiB.
+  In both cases also when the packs and what is still to come would together go over what
+  one agent may take. What a sleeping member had then comes from the engine once, when it
+  wakes. What is still to come is estimated, from `size` and the living part of each pack:
+  for contents that pack very unevenly one round may still end with `no-room`, and the next
+  one mends it.
 - `need` counts only when `for` and the cache have the same device number. Two subvolumes of
   one btrfs, or two datasets of one ZFS pool, share their free space but not that number: there
   the cache makes no room for a folder that comes. `free` holds there too.
