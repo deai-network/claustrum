@@ -49,6 +49,11 @@ func folderList(t *testing.T, root string) List {
 		case unix.S_IFDIR:
 			e.Kind = 'd'
 		case unix.S_IFLNK:
+			if e.Target = first[st.Ino]; e.Target != "" {
+				e.Kind = 'h'
+				break
+			}
+			first[st.Ino] = name
 			e.Kind = 'l'
 			if e.Target, err = os.Readlink(path); err != nil {
 				return err
@@ -336,13 +341,40 @@ func wantArchive(t *testing.T, what string, targz []byte, l List) {
 		}
 		got[path] = e // of a folder the second one counts
 	}
+	want := map[string]Entry{}
 	for _, e := range l {
-		if got[e.Path] != e {
-			t.Fatalf("%s: %q is\n%+v, not\n%+v", what, e.Path, got[e.Path], e)
+		want[e.Path] = e
+	}
+	sameLinks(got)
+	sameLinks(want)
+	for path, e := range want {
+		if got[path] != e {
+			t.Fatalf("%s: %q is\n%+v, not\n%+v", what, path, got[path], e)
 		}
 	}
 	if len(got) != len(l) {
 		t.Fatalf("%s: %d entries, not %d", what, len(got), len(l))
+	}
+}
+
+// sameLinks makes all names of a link alike: which of them is the link and which
+// a further name is the archive's own affair.
+func sameLinks(all map[string]Entry) {
+	names := map[string][]string{}
+	for path, e := range all {
+		if e.Kind == 'h' && all[e.Target].Kind == 'l' {
+			names[e.Target] = append(names[e.Target], path)
+		}
+	}
+	for link, further := range names {
+		further = append(further, link)
+		slices.Sort(further)
+		text := all[link].Target
+		for _, path := range further {
+			e := all[path]
+			e.Kind, e.Target = 'l', text+"\x00"+strings.Join(further, "\x00")
+			all[path] = e
+		}
 	}
 }
 

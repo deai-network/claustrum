@@ -24,7 +24,9 @@ def odd(rng, tree):
         path = rng.choice(("", "src/", "docs/")) + name
         if not tree.exists(path):
             tree.write(path, rng.randbytes(rng.randrange(400)), mode=rng.choice((0o600, 0o4755, 0o444)))
-    tree.symlink(f"src/out {rng.random()}", "../" * rng.randrange(1, 45) + "\udcfe")
+    link = f"src/out {rng.random()}"
+    tree.symlink(link, "../" * rng.randrange(1, 45) + "\udcfe")
+    tree.link(link, rng.choice(("", "docs/", "src/", "zz/")) + f"again {rng.random()}")
 
 
 def values(rng, tree):

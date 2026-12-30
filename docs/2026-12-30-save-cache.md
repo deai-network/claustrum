@@ -87,11 +87,15 @@ before the `end`, but whether the archive's last block arrived only its reader s
 `tar` and BusyBox refuse an archive that is cut there. Whoever writes the archive into a file
 has to read that file to its end before it counts.
 
-The archive is a GNU tar in a gzip stream that isn't packed: folders with u+rwx and links,
-by their paths; files, those of the cache first; hard links; the folders once more with
-their own mode and time. An owner's name above 31 bytes is left out. A file is opened in
-full before its header goes out, and compared with its checksum as it passes; a file that
-is wrong leaves the archive without its end, so `tar` fails too.
+The archive is a GNU tar in a gzip stream that isn't packed: folders with u+rwx, links and
+each further name of a link, by their paths; files, those of the cache first; hard links to
+files; the folders once more with their own mode and time. Of a link's names the one that
+comes first in this order is the link itself and the others are hard links to it, whichever
+is the link in the list: GNU `tar` makes a link that leads out, and so each name of it, only
+at its end, and can't do it in a read-only folder that it has left by then. An owner's name
+above 31 bytes is left out. A file is opened in full before its header goes out, and
+compared with its checksum as it passes; a file that is wrong leaves the archive without its
+end, so `tar` fails too.
 
 What was given is put into the cache as it passes. When the cache itself fails after the
 program has begun with the list's files (it was deleted, its lock is held for too long, the

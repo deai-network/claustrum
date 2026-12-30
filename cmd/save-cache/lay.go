@@ -14,10 +14,12 @@ import (
 // runLay is "lay": it writes the archive of the list to r.stdout, in the order
 // of the engine's own: the folders, writable for their owner, and the links, by
 // their paths; the files, those from the cache first and then what the engine
-// gives; the hard links; and the folders once more, with their own mode.
+// gives; the hard links to files; and the folders once more, with their own mode.
 //
 // The links come early because tar makes one that leads out of the folder only
 // at its end, and fails with it in a read-only folder that it has left by then.
+// The same goes for each further name of a link. The name that comes first in
+// this order is the link itself, which may be another one than in the list.
 //
 // Every file is compared with its checksum as it passes. Whatever is wrong with
 // it, the archive then never gets its end, so tar fails too.
@@ -120,11 +122,30 @@ func (l *laying) members() error {
 			return err
 		}
 	}
-	tree := l.tree()
+	links := map[string]int{} // by the path in the list
+	for i, e := range l.list {
+		if e.Kind == 'l' {
+			links[e.Path] = i
+		}
+	}
+	tree := l.tree(links)
+	named := map[int]string{} // a link's position in the list: its first name here
 	for _, i := range tree {
 		e := l.list[i]
-		if e.Kind == 'd' {
+		switch e.Kind {
+		case 'd':
 			e.Mode |= 0o700
+		case 'l', 'h':
+			link := i
+			if e.Kind == 'h' {
+				link = links[e.Target]
+			}
+			if first, ok := named[link]; ok {
+				e.Kind, e.Target = 'h', first
+			} else {
+				named[link] = e.Path
+				e.Kind, e.Target = 'l', l.list[link].Target
+			}
 		}
 		if err := l.plain(i, e); err != nil {
 			return err
@@ -157,7 +178,7 @@ func (l *laying) members() error {
 		return err
 	}
 	for i, e := range l.list {
-		if e.Kind == 'h' {
+		if _, toLink := links[e.Target]; e.Kind == 'h' && !toLink {
 			if err := l.plain(i, e); err != nil {
 				return err
 			}
@@ -173,13 +194,14 @@ func (l *laying) members() error {
 	return nil
 }
 
-// tree is the positions of the folders and links, each after the folder it is
-// in.
-func (l *laying) tree() []int {
+// tree is the positions of the folders, the links and their further names, each
+// after the folder it is in.
+func (l *laying) tree(links map[string]int) []int {
 	var at []int
 	steps := map[int][]string{}
 	for i, e := range l.list {
-		if e.Kind == 'd' || e.Kind == 'l' {
+		_, toLink := links[e.Target]
+		if e.Kind == 'd' || e.Kind == 'l' || e.Kind == 'h' && toLink {
 			at = append(at, i)
 			if e.Path != "." {
 				steps[i] = strings.Split(e.Path, "/")

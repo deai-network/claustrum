@@ -100,7 +100,7 @@ func (c *changing) writable(root string) {
 func (c *changing) change() {
 	c.writable(c.root)
 	for range 1 + c.rng.IntN(15) {
-		switch c.rng.IntN(13) {
+		switch c.rng.IntN(14) {
 		case 0, 1, 2:
 			c.write(c.fresh(), c.contents())
 		case 3: // grown, as a conversation
@@ -129,6 +129,8 @@ func (c *changing) change() {
 			os.Symlink([]string{"a", "../..", "/etc/passwd", "no\nwhere\xff", "."}[c.rng.IntN(5)], c.fresh())
 		case 10:
 			os.Link(c.file(), c.fresh())
+		case 13:
+			os.Link(c.one(c.below(fs.ModeSymlink, true)), c.fresh())
 		case 11:
 			unix.Mkfifo(c.fresh(), 0o600)
 		case 12: // the same contents at another place, or moved
