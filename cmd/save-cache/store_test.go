@@ -441,20 +441,25 @@ func TestLeftoversOfAKillGo(t *testing.T) {
 }
 
 func TestIndexIsKeptEvery64Packs(t *testing.T) {
+	if indexEvery != 64 {
+		t.Fatal(indexEvery)
+	}
+	swap(t, &indexEvery, 4) // 64 would be 256 MiB in memory
 	files := newCountedFiles()
 	s := testStore(t, files, 1<<30)
 	b := noise(1, packSize)
 	var sums []Sum
-	for i := range 70 {
+	for i := range 10 {
 		b[0], b[1] = byte(i), 1
 		sums = append(sums, write(t, s, b))
 	}
 	// no Finish: as after a kill
+	// (up to 4 of the 10 packs are still on their way)
 	if files.indexPuts != 1 {
 		t.Fatal(files.indexPuts, "indexes")
 	}
 	h, _ := testStore(t, files, 1<<30).Have(sums)
-	if !h[0] || !h[63] || h[69] {
+	if !h[0] || !h[3] || h[9] {
 		t.Fatal(h)
 	}
 }
