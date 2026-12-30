@@ -130,7 +130,7 @@ func (m *memStore) Write(sum Sum, size int64, alive func(), r io.Reader) error {
 	return nil
 }
 
-func (m *memStore) Drop(keep []Sum, alive func()) error {
+func (m *memStore) Drop(keep []Sum, anew bool, alive func()) error {
 	m.mu.Lock()
 	m.drops = append(m.drops, slices.Clone(keep))
 	maps.DeleteFunc(m.files, func(s Sum, _ []byte) bool { return !slices.Contains(keep, s) })
@@ -401,7 +401,7 @@ func TestMemStore(t *testing.T) {
 	if err := m.Read(a, alive, &out); !errors.Is(err, ErrGone) || out.Len() != 0 {
 		t.Fatal(err)
 	}
-	if err := m.Drop(nil, alive); err != nil || lives != 5 {
+	if err := m.Drop(nil, true, alive); err != nil || lives != 5 {
 		t.Fatal(err, lives)
 	}
 	if use, _ := m.Finish(alive); use.Used != 0 || use.Kept || use.Why != "no-room" {

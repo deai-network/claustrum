@@ -264,7 +264,7 @@ func (d *door) serve(p *peer) {
 	var named []Sum
 	for {
 		typ, b, err := p.next()
-		if err != nil || !placed(typ, len(b)) {
+		if err != nil || !placed(typ, len(b)) || typ == doorDrop && len(b) == 1 && b[0] != dropKeeps {
 			return
 		}
 		if d.store == nil {
@@ -285,7 +285,7 @@ func (d *door) serve(p *peer) {
 			}
 			named = append(named, sumsOf(b)...)
 		case doorDrop:
-			if err = d.store.Drop(named, p.alive); err == nil {
+			if err = d.store.Drop(named, len(b) == 0, p.alive); err == nil {
 				err = p.send(doorDropped, nil)
 			}
 			named = nil
@@ -314,7 +314,9 @@ func placed(typ byte, n int) bool {
 		return n == 32
 	case doorWrite:
 		return n == 40
-	case doorDrop, doorFinish:
+	case doorDrop:
+		return n <= 1
+	case doorFinish:
 		return n == 0
 	}
 	return false
@@ -672,11 +674,15 @@ func (s *doorStore) sendContents(size int64, r io.Reader) error {
 	return failed
 }
 
-func (s *doorStore) Drop(keep []Sum, alive func()) error {
+func (s *doorStore) Drop(keep []Sum, anew bool, alive func()) error {
 	if err := s.sendSums(doorName, keep); err != nil {
 		return err
 	}
-	if err := s.send(doorDrop, nil); err != nil {
+	var how []byte
+	if !anew {
+		how = []byte{dropKeeps}
+	}
+	if err := s.send(doorDrop, how); err != nil {
 		return err
 	}
 	return s.expect(doorDropped, alive)
