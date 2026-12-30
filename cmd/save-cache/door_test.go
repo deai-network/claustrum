@@ -204,6 +204,12 @@ func TestSameAnswersAsWithoutDoor(t *testing.T) {
 		say("short", s.Write(sumOf("abc"), 3, alive, strings.NewReader("ab")))
 		say("over", s.Write(sumOf("abc"), 3, alive, strings.NewReader("abcd")))
 		lives = before // the door finds these by itself, without the store
+		// one that is too long for that: the store has to find it, and "keep" to say it
+		large := strings.Repeat("y", sentWhole+1)
+		sum := sumOf(large)
+		say("large, wrong", s.Write(sum, int64(len(large)), alive, strings.NewReader(large[1:]+"z")))
+		say("large, short", s.Write(sum, int64(len(large)), alive, strings.NewReader(large[1:])))
+		say("large, over", s.Write(sum, int64(len(large)), alive, strings.NewReader(large+"y")))
 		// which kind of full it is stays with the store: Finish's "why" says it
 		say("full", errors.Is(s.Write(sumOf(long+"y"), int64(len(long))+1, alive, strings.NewReader(long+"y")), ErrFull))
 		say("gone", s.Read(sumOf("never"), alive, io.Discard))
