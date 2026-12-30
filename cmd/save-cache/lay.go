@@ -44,17 +44,19 @@ func runLay(r *run, h Head) error {
 	if err != nil {
 		return err
 	}
-	if finishErr != nil {
-		use = Use{Why: "failed"} // nothing was counted
-	} else if l.lost && use.Kept {
+	if l.lost && use.Kept {
 		use.Kept, use.Why = false, "failed"
 	}
 	if err := l.out.flush(); err != nil {
 		return err
 	}
 	l.end.Use = use
+	var end any = l.end
+	if finishErr != nil {
+		end = uncountedEnd{l.end.CacheBytes, l.end.ServerBytes, l.end.Thrown, false, "failed"}
+	}
 	// before the archive's end: over SSH what tar prints comes after it
-	if err := r.out.end(l.end); err != nil {
+	if err := r.out.end(end); err != nil {
 		return err
 	}
 	// Said is said: the exit code never speaks against the last line. All members

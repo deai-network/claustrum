@@ -46,7 +46,7 @@ const (
 	doorFull       byte = 'f' // no room
 	doorWrong      byte = 'w' // not what the checksum says
 	doorName       byte = 'N' // checksums to keep
-	doorDrop       byte = 'D' // what wasn't named goes; with dropKeeps, begin nothing anew
+	doorDrop       byte = 'D' // what wasn't named goes; dropKeeps: begin anew later
 	doorDropped    byte = 'd'
 	doorFinish     byte = 'F'
 	doorUse        byte = 'e' // a Use, JSON
@@ -400,6 +400,16 @@ type layEnd struct {
 	ServerBytes int64 `json:"server_bytes"` // contents that the engine gave
 	Thrown      int64 `json:"thrown"`       // stored files found damaged and thrown away
 	Use
+}
+
+// uncountedEnd is a layEnd when the store failed at its end, so that nobody
+// counted what the cache takes: "used" and "agents" aren't in it.
+type uncountedEnd struct {
+	CacheBytes  int64  `json:"cache_bytes"`
+	ServerBytes int64  `json:"server_bytes"`
+	Thrown      int64  `json:"thrown"`
+	Kept        bool   `json:"kept"`
+	Why         string `json:"why"`
 }
 
 // fillEnd is the "end" line of "fill".
