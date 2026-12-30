@@ -4,11 +4,17 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestVersion(t *testing.T) {
@@ -55,8 +61,8 @@ func TestWrongUseIsExitTwo(t *testing.T) {
 	}
 }
 
-// Each command reaches its own function with the head, and what it returns is
-// the last line and the exit code.
+// A head that doesn't come is told as the last line, on descriptor 4 for "lay"
+// and on standard output for the others.
 func TestFailuresAreTheLastLine(t *testing.T) {
 	useStore(t, newMemStore())
 	dir := testCacheDir(t)
@@ -67,6 +73,89 @@ func TestFailuresAreTheLastLine(t *testing.T) {
 	code, out, back = runCmd(strings.NewReader(""), "fill", "--cache", dir, "--folder", "/x")
 	if code != exitGivenUp || back != "" || !strings.Contains(out, `"code":"bad-input"`) {
 		t.Errorf("fill: %d %q %q", code, out, back)
+	}
+}
+
+// What a command returns is the last line and the exit code: 3 when no cache
+// is possible here, 4 when the program gave up.
+func TestExitCodeIsTheFailures(t *testing.T) {
+	old := commands["trim"]
+	t.Cleanup(func() { commands["trim"] = old })
+	for _, c := range []struct {
+		err  error
+		code int
+		line string
+	}{
+		{errBusy, 3, `{"failed":{"code":"busy",`},
+		{noCache("not-ours", "x"), 3, `{"failed":{"code":"not-ours",`},
+		{gaveUp("damaged", "x"), 4, `{"failed":{"code":"damaged",`},
+		{errors.New("anything else"), 4, `{"failed":{"code":"io",`},
+	} {
+		changed := old
+		changed.run = func(*run, Head) error { return c.err }
+		commands["trim"] = changed
+		code, out, _ := runCmd(&newInput().head(map[string]any{"v": 1}).Buffer, "trim", "--cache", testCacheDir(t))
+		if code != c.code || !strings.HasPrefix(out, c.line) {
+			t.Errorf("%v: exit %d, %q", c.err, code, out)
+		}
+	}
+}
+
+// The real process, held at its head: files of its own only, no core file, no
+// look into it by others, and a reader that is gone doesn't end it. The child
+// is this test binary, which takes all that away before it becomes the program.
+func TestProcessIsSettled(t *testing.T) {
+	if dir := os.Getenv("SAVE_CACHE_TEST_PROGRAM"); dir != "" {
+		unix.Umask(0)
+		var core unix.Rlimit
+		unix.Getrlimit(unix.RLIMIT_CORE, &core)
+		core.Cur = core.Max
+		unix.Setrlimit(unix.RLIMIT_CORE, &core)
+		os.Args = []string{"save-cache", "trim", "--cache", dir}
+		main()
+	}
+	child := exec.Command(os.Args[0], "-test.run=^TestProcessIsSettled$")
+	child.Env = append(os.Environ(), "SAVE_CACHE_TEST_PROGRAM="+testCacheDir(t))
+	stdin, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer child.Wait()
+	defer stdin.Close()
+	of := func(file string) (string, error) {
+		b, err := os.ReadFile(fmt.Sprintf("/proc/%d/%s", child.Process.Pid, file))
+		return string(b), err
+	}
+	var wrong []string
+	for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		wrong = nil
+		status, _ := of("status")
+		if !strings.Contains(status, "Umask:\t0077\n") {
+			wrong = append(wrong, "umask is not 077")
+		}
+		_, after, _ := strings.Cut(status, "SigIgn:\t")
+		ignored, _, _ := strings.Cut(after, "\n")
+		if mask, _ := strconv.ParseUint(ignored, 16, 64); mask&(1<<(syscall.SIGPIPE-1)) == 0 {
+			wrong = append(wrong, "SIGPIPE ends it")
+		}
+		limits, _ := of("limits")
+		_, after, _ = strings.Cut(limits, "Max core file size")
+		if f := strings.Fields(after); len(f) < 2 || f[0] != "0" || f[1] != "0" {
+			wrong = append(wrong, "a core file may be written")
+		}
+		// root reads it all the same
+		if _, err := of("environ"); os.Geteuid() != 0 && !errors.Is(err, fs.ErrPermission) {
+			wrong = append(wrong, "others may look into it")
+		}
+		if wrong == nil {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatal(strings.Join(wrong, ", "))
+		}
 	}
 }
 

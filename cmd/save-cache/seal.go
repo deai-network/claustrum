@@ -21,7 +21,7 @@ type sealContext struct {
 
 var errDamaged = gaveUp("damaged", "a stored file is damaged")
 
-const maxSealed = 1 << 30
+var maxSealed = 1 << 30
 
 // A sealed file is magic | salt (32 random bytes) | AES-256-GCM output. Its
 // key is HKDF-SHA256 of the agent's key with that salt and the context as info,

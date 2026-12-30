@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // Standard input and the door are rows of frames: one byte of type, four bytes
@@ -226,6 +227,10 @@ func parseHead(payload []byte, cmd string, door bool) (Head, error) {
 			*n.to = *n.from
 		}
 	}
+	// JSON gives U+FFFD for what isn't UTF-8, and that names something else.
+	if strings.ContainsRune(raw.For, utf8.RuneError) {
+		return bad("for is not UTF-8")
+	}
 	if cmd == "fill" {
 		if raw.Parts == nil {
 			return bad("no parts")
@@ -234,8 +239,8 @@ func parseHead(payload []byte, cmd string, door bool) (Head, error) {
 			part := Part{}
 			if p.At != nil {
 				at, ok := below(*p.At)
-				if !ok {
-					return bad("a part is not below the folder")
+				if !ok || strings.ContainsRune(at, utf8.RuneError) {
+					return bad("a part is not a UTF-8 path below the folder")
 				}
 				part.At = &at
 			}

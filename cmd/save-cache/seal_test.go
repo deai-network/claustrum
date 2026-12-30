@@ -107,3 +107,26 @@ func TestSealAgainstFixedVector(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestTooMuchForOneStoredFile(t *testing.T) {
+	if maxSealed != 1<<30 {
+		t.Fatal("the limit is", maxSealed)
+	}
+	old := maxSealed
+	t.Cleanup(func() { maxSealed = old })
+	maxSealed = 100
+	fits := mustSeal(t, make([]byte, 100-sealLen))
+	if len(fits) != 100 {
+		t.Fatal(len(fits))
+	}
+	if _, err := seal(testKey, testSealContext, make([]byte, 101-sealLen)); codeOf(err) != "io" {
+		t.Error("one byte too much is sealed:", err)
+	}
+	if _, err := open(testKey, testSealContext, fits); err != nil {
+		t.Error(err)
+	}
+	maxSealed = 99
+	if _, err := open(testKey, testSealContext, fits); !errors.Is(err, errDamaged) {
+		t.Error("a stored file over the limit opens:", err)
+	}
+}
