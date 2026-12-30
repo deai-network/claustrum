@@ -692,7 +692,7 @@ func (s *doorStore) Finish(alive func()) (Use, error) {
 	}
 	var use Use
 	if typ != doorUse || json.Unmarshal(p, &use) != nil || use.Used < 0 || use.Agents < 0 ||
-		!slices.Contains([]string{"", "too-large", "no-room", "disk-full"}, use.Why) {
+		!slices.Contains([]string{"", "too-large", "no-room", "disk-full", "failed"}, use.Why) {
 		return Use{}, s.wrong()
 	}
 	s.fail("the door is closed") // nothing is called after Finish

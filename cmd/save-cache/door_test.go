@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -813,5 +814,19 @@ func TestSlowReaderOfContentsIsNotHungUpOn(t *testing.T) {
 	}
 	if n != len(long) {
 		t.Fatal(n)
+	}
+}
+
+func TestDoorKnowsEachWhy(t *testing.T) {
+	for why, known := range map[string]bool{"": true, "too-large": true, "no-room": true, "disk-full": true, "failed": true, "else": false} {
+		s := keeper(t, func(typ byte, c net.Conn) {
+			if typ == doorFinish {
+				b, _ := json.Marshal(Use{Used: 1, Agents: 1, Kept: why == "", Why: why})
+				send(c, doorUse, b)
+			}
+		})
+		if use, err := s.Finish(nobody); (err == nil) != known || known && use.Why != why {
+			t.Errorf("%q: %+v %v", why, use, err)
+		}
 	}
 }
