@@ -102,7 +102,7 @@ func (c *cache) name() string { return filepath.Base(c.dir) }
 func openCache(dir string, h Head) (*cache, error) {
 	// another may delete the cache between two steps: then once more
 	for range 100 {
-		above, fd, err := openFolder(dir, true)
+		above, fd, err := openCacheFolder(dir, true)
 		if err == nil {
 			unix.Close(above)
 			var lock int
@@ -138,10 +138,10 @@ func notHere(what string, err error) error {
 	return f
 }
 
-// openFolder opens the cache's folder and the one above it, making them if
+// openCacheFolder opens the cache's folder and the one above it, making them if
 // told to; ENOENT when one is missing. The account's cache folder, the folder
 // of all caches and the cache's own must each be the account's and no link.
-func openFolder(dir string, create bool) (above, fd int, err error) {
+func openCacheFolder(dir string, create bool) (above, fd int, err error) {
 	all := filepath.Dir(dir)
 	accounts := filepath.Dir(all)
 	above, err = unix.Open(filepath.Dir(accounts), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
@@ -347,10 +347,10 @@ func makeUsed(dir int) error {
 // census is what a count found.
 type census struct {
 	total  int64
-	agents []counted
+	agents []diskUse
 }
 
-type counted struct {
+type diskUse struct {
 	name  string
 	bytes int64
 	used  int64 // ns; 0: not known, the longest unused
@@ -376,9 +376,9 @@ func (n census) use() Use {
 }
 
 // others are the agents but this one, the longest unused first.
-func (n census) others(agent string) []counted {
-	list := slices.DeleteFunc(slices.Clone(n.agents), func(a counted) bool { return a.name == agent })
-	slices.SortFunc(list, func(a, b counted) int { return cmp.Or(cmp.Compare(a.used, b.used), cmp.Compare(a.name, b.name)) })
+func (n census) others(agent string) []diskUse {
+	list := slices.DeleteFunc(slices.Clone(n.agents), func(a diskUse) bool { return a.name == agent })
+	slices.SortFunc(list, func(a, b diskUse) int { return cmp.Or(cmp.Compare(a.used, b.used), cmp.Compare(a.name, b.name)) })
 	return list
 }
 
@@ -401,7 +401,7 @@ func (c *cache) count(finish bool, alive func()) (census, error) {
 		}
 		n.total += bytes
 		if isDir && isHex32(name) {
-			a := counted{name: name, bytes: bytes}
+			a := diskUse{name: name, bytes: bytes}
 			var st unix.Stat_t
 			if unix.Fstatat(c.fd, name+"/"+usedName, &st, unix.AT_SYMLINK_NOFOLLOW) == nil {
 				a.used = st.Mtim.Nano()
@@ -516,9 +516,9 @@ func random() string {
 // evict removes agents in the order given, those whose lock is held left out,
 // until missing bytes are free, and gives the bytes. Not partly: when all of
 // them together aren't enough, none goes. Called with the cache's lock.
-func (c *cache) evict(agents []counted, missing int64, partly bool, alive func()) (freed int64) {
+func (c *cache) evict(agents []diskUse, missing int64, partly bool, alive func()) (freed int64) {
 	type held struct {
-		counted
+		diskUse
 		lock int
 	}
 	var going []held
@@ -693,12 +693,12 @@ func (c *cache) makeRoom(alive func()) (use Use, err error) {
 
 		others := now.others(h.Agent)
 		if h.Living != nil {
-			unknown := slices.DeleteFunc(slices.Clone(others), func(a counted) bool { return slices.Contains(h.Living, a.name) })
-			others = slices.DeleteFunc(others, func(a counted) bool { return !slices.Contains(h.Living, a.name) })
+			unknown := slices.DeleteFunc(slices.Clone(others), func(a diskUse) bool { return slices.Contains(h.Living, a.name) })
+			others = slices.DeleteFunc(others, func(a diskUse) bool { return !slices.Contains(h.Living, a.name) })
 			count(c.evict(unknown, math.MaxInt64, true, alive))
 		}
 		why := h.verdict()
-		own := slices.DeleteFunc(slices.Clone(now.agents), func(a counted) bool { return a.name != h.Agent })
+		own := slices.DeleteFunc(slices.Clone(now.agents), func(a diskUse) bool { return a.name != h.Agent })
 		if why == "too-large" {
 			count(c.evict(own, math.MaxInt64, true, alive))
 			own = nil
@@ -707,7 +707,8 @@ func (c *cache) makeRoom(alive func()) (use Use, err error) {
 		if missing() > 0 && (!h.SpareOwn || h.Limit >= 0 && total > h.Limit) {
 			if freed := c.evict(own, 1, true, alive); freed > 0 {
 				count(freed)
-				if why == "" {
+				// one that was above the size set, and needs less, may be filled anew
+				if why == "" && !h.SpareOwn {
 					why = "no-room"
 				}
 			}
@@ -741,7 +742,7 @@ func (c *cache) use() (use Use, err error) {
 // the hands of sessions that work there: they find it gone (errRemoved).
 func deleteCache(dir string) error {
 	for {
-		above, fd, err := openFolder(dir, false)
+		above, fd, err := openCacheFolder(dir, false)
 		if err == unix.ENOENT {
 			return nil
 		} else if err != nil {
@@ -983,7 +984,7 @@ func (a *agentDir) read(name string) ([]byte, error) {
 	if err := unix.Fstat(fd, &st); err != nil {
 		return nil, ioFailed("cannot read a stored file", err)
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size > maxSealed {
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Size > int64(maxSealed) {
 		return nil, errDamaged
 	}
 	data := make([]byte, st.Size)
