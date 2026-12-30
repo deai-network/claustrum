@@ -106,14 +106,15 @@ func (m *memStore) Read(sum Sum, alive func(), w io.Writer) error {
 	return err
 }
 
-func (m *memStore) Write(sum Sum, size int64, r io.Reader) error {
+func (m *memStore) Write(sum Sum, size int64, alive func(), r io.Reader) error {
+	alive()
 	m.mu.Lock()
 	m.writes = append(m.writes, sum)
 	_, there := m.files[sum]
 	if !there && m.limit > 0 && m.used()+size > m.limit {
 		m.full = true
 		m.mu.Unlock()
-		return ErrFull
+		return errNoRoom
 	}
 	m.mu.Unlock()
 	b, err := io.ReadAll(r)
@@ -138,7 +139,8 @@ func (m *memStore) Drop(keep []Sum, alive func()) error {
 	return nil
 }
 
-func (m *memStore) Finish() (Use, error) {
+func (m *memStore) Finish(alive func()) (Use, error) {
+	alive()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.finished++
@@ -168,7 +170,8 @@ type memFiles struct {
 
 func newMemFiles() *memFiles { return &memFiles{files: map[string][]byte{}} }
 
-func (m *memFiles) put(name string, data []byte) error {
+func (m *memFiles) put(name string, data []byte, alive func()) error {
+	alive()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n := int64(len(data))
@@ -178,7 +181,7 @@ func (m *memFiles) put(name string, data []byte) error {
 		}
 	}
 	if m.limit > 0 && n > m.limit {
-		return ErrFull
+		return errNoRoom
 	}
 	m.files[name] = bytes.Clone(data)
 	return nil
@@ -205,6 +208,17 @@ func (m *memFiles) remove(name string) error {
 	defer m.mu.Unlock()
 	delete(m.files, name)
 	return nil
+}
+
+// taken counts each file as its size in whole blocks of 4 KiB.
+func (m *memFiles) taken() (int64, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var n int64
+	for _, b := range m.files {
+		n += (int64(len(b)) + 4095) &^ 4095
+	}
+	return n, nil
 }
 
 func (m *memFiles) markUsed() error {
@@ -368,15 +382,15 @@ func TestMemStore(t *testing.T) {
 	if err := m.Read(a, alive, &out); err != nil || out.String() != "aaaa" || lives != 1 {
 		t.Fatal(err, lives)
 	}
-	if err := m.Write(b, 4, strings.NewReader("cccc")); !errors.Is(err, ErrWrong) {
+	if err := m.Write(b, 4, alive, strings.NewReader("cccc")); !errors.Is(err, ErrWrong) {
 		t.Fatal(err)
 	}
 	m.limit = 6
-	if err := m.Write(b, 4, strings.NewReader("bbbb")); !errors.Is(err, ErrFull) {
+	if err := m.Write(b, 4, alive, strings.NewReader("bbbb")); !errors.Is(err, ErrFull) {
 		t.Fatal(err)
 	}
 	m.limit = 0
-	if err := m.Write(b, 4, strings.NewReader("bbbb")); err != nil {
+	if err := m.Write(b, 4, alive, strings.NewReader("bbbb")); err != nil {
 		t.Fatal(err)
 	}
 	m.damage(a)
@@ -387,10 +401,35 @@ func TestMemStore(t *testing.T) {
 	if err := m.Read(a, alive, &out); !errors.Is(err, ErrGone) || out.Len() != 0 {
 		t.Fatal(err)
 	}
-	if err := m.Drop(nil, alive); err != nil || lives != 2 {
+	if err := m.Drop(nil, alive); err != nil || lives != 5 {
 		t.Fatal(err, lives)
 	}
-	if use, _ := m.Finish(); use.Used != 0 || use.Kept || use.Why != "no-room" {
+	if use, _ := m.Finish(alive); use.Used != 0 || use.Kept || use.Why != "no-room" {
 		t.Fatal(use)
+	}
+	if lives != 6 {
+		t.Fatal("alive calls:", lives)
+	}
+}
+
+func TestMemFiles(t *testing.T) {
+	m := newMemFiles()
+	m.limit = 5000
+	lives := 0
+	alive := func() { lives++ }
+	if err := m.put("index", []byte("x"), alive); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.put("p-1", make([]byte, 4097), alive); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.put("p-2", make([]byte, 4097), alive); !errors.Is(err, ErrFull) || errors.Is(err, errDiskFull) || lives != 3 {
+		t.Fatal(err, lives)
+	}
+	if n, err := m.taken(); err != nil || n != 3*4096 {
+		t.Fatal(n, err)
+	}
+	if !errors.Is(errDiskFull, ErrFull) || errors.Is(errDiskFull, errNoRoom) {
+		t.Fatal("the two kinds of full")
 	}
 }
