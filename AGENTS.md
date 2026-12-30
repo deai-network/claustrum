@@ -54,6 +54,7 @@ shares no code with the sandbox, and the sandbox's scope above doesn't change by
 
 `cmd/save-cache` is a third program; it shares no code with the sandbox or the gate.
 It keeps the contents of saved files, encrypted, in a cache folder of the account.
+Its formats and rules are in `docs/2026-12-30-save-cache.md`: change both together.
 
 - The cache costs time when it fails, never work: what is read from it is checked,
   and a failure is one line with a code (`main.go`).
@@ -64,7 +65,9 @@ It keeps the contents of saved files, encrypted, in a cache folder of the accoun
 - `--cache` takes only a folder `optio-save-cache/<32 hex>`.
 - Go's own library and `golang.org/x/sys`, nothing else.
 - Tests use `kit_test.go` (a store in memory, a builder for lists, the engine's
-  input) and folders of their own.
+  input) and folders of their own. `wholekit_test.go`, `whole_test.go` and
+  `kill_test.go` run the whole program on a real disk, also as a process that is
+  killed.
 
 ## License
 

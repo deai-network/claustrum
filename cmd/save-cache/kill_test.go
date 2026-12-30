@@ -275,6 +275,10 @@ func TestKilledAnywhere(t *testing.T) {
 		})
 	}
 	t.Run("random moments", func(t *testing.T) {
+		moments := 200
+		if testing.Short() {
+			moments = 40
+		}
 		commands := []string{"fill", "lay", "keep", "client"}
 		// how long each takes when nobody kills it
 		takes := map[string]time.Duration{}
@@ -288,7 +292,7 @@ func TestKilledAnywhere(t *testing.T) {
 		}
 		var mu sync.Mutex
 		killed := map[string]int{}
-		eachBeside(t, 200, func(t *testing.T, i int) {
+		eachBeside(t, moments, func(t *testing.T, i int) {
 			command := commands[i%len(commands)]
 			rng := rand.New(rand.NewPCG(uint64(i), 7))
 			v := &victim{t: t, after: time.Duration(1 + rng.Int64N(int64(takes[command])))}
@@ -301,9 +305,9 @@ func TestKilledAnywhere(t *testing.T) {
 				mu.Unlock()
 			}
 		})
-		t.Log("killed while they ran:", killed, "of 50 each, which take", takes)
+		t.Log("killed while they ran:", killed, "of", moments/len(commands), "each, which take", takes)
 		for _, c := range commands {
-			if killed[c] < 10 {
+			if killed[c] < moments/20 {
 				t.Error(c, "was killed", killed[c], "times only")
 			}
 		}

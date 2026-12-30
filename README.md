@@ -283,7 +283,8 @@ held by the gate. `make gate` builds it.
 `cmd/save-cache` keeps the contents of saved files, encrypted with a key that
 comes on standard input, in a cache folder of the account
 (`…/optio-save-cache/<32 hex>`), and writes a save's archive from what it has and
-what it is given. `make save-cache` builds it.
+what it is given. `make save-cache` builds it. Formats and rules:
+[docs/2026-12-30-save-cache.md](docs/2026-12-30-save-cache.md).
 
 ## Build
 
