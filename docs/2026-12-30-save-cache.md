@@ -203,7 +203,9 @@ was last used, and the sizes and times of its packs.
   its contents are removed and filled anew.
 - When nothing more may go: `no-room`. When `free` would not stay free, or the disk
   refuses: `disk-full`, and nobody goes for that. What is stored stays.
-- An index that finds no room takes the newest pack of its session with it.
+- An index that finds no room inside the limit takes the newest pack of its session with it,
+  and the next one, until it fits. On a full disk only packs go that no index on the disk
+  names yet; what an earlier index names stays, with that index.
 
 ## Tests
 
