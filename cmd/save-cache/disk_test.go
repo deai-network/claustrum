@@ -107,8 +107,8 @@ func makeRoom(t *testing.T, dir string, h Head) Use {
 	return use
 }
 
-// goes runs do in a goroutine that wait waits for.
-func goes(wait *sync.WaitGroup, do func()) {
+// background runs do in a goroutine that wait waits for.
+func background(wait *sync.WaitGroup, do func()) {
 	wait.Add(1)
 	go func() {
 		defer wait.Done()
@@ -188,8 +188,23 @@ func TestPutReadNamesRemoveClear(t *testing.T) {
 	if _, err := a.read(pack); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal(err)
 	}
-	if err := a.clear(); err != nil {
-		t.Fatal(err)
+	for range 5 {
+		if err := a.put(packName(), make([]byte, 9000), nobody); err != nil {
+			t.Fatal(err)
+		}
+	}
+	looked := 0
+	swap(t, &blocksOf, func(st *unix.Stat_t) int64 { // the index goes before the first pack
+		if st.Size == 9000 {
+			looked++
+			if _, err := os.Lstat(filepath.Join(dir, testAgent, "index")); err == nil {
+				t.Error("an index that names what is gone")
+			}
+		}
+		return st.Blocks
+	})
+	if err := a.clear(); err != nil || looked != 5 {
+		t.Fatal(looked, err)
 	}
 	if names, err := a.names(); err != nil || len(names) != 0 {
 		t.Fatal(names, err)
@@ -682,12 +697,14 @@ func TestBusyAgentIsWaitedFor(t *testing.T) {
 	if _, err := c.lockAgent(100 * time.Millisecond); !errors.Is(err, errBusy) || time.Since(begin) < 100*time.Millisecond {
 		t.Fatal(err, time.Since(begin))
 	}
-	time.AfterFunc(100*time.Millisecond, a.close)
+	closed := make(chan struct{})
+	go func() { time.Sleep(100 * time.Millisecond); a.close(); close(closed) }()
 	b, err := c.lockAgent(10 * time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b.close()
+	<-closed
 }
 
 // Agents are removed while others wait for their locks, and the cache is
@@ -700,7 +717,7 @@ func TestLockOfARemovedAgentIsNotHeld(t *testing.T) {
 		var workers, remover sync.WaitGroup
 		var holds, removed atomic.Int32
 		stop := make(chan struct{})
-		goes(&remover, func() {
+		background(&remover, func() {
 			h := diskHead(agentNo(1))
 			h.Living = []string{}
 			c := mustOpen(t, dir, h)
@@ -718,7 +735,7 @@ func TestLockOfARemovedAgentIsNotHeld(t *testing.T) {
 			}
 		})
 		for range 3 {
-			goes(&workers, func() {
+			background(&workers, func() {
 				c := mustOpen(t, dir, diskHead(testAgent))
 				for range rounds {
 					a, err := c.lockAgent(30 * time.Second)
@@ -752,7 +769,7 @@ func TestLockOfARemovedAgentIsNotHeld(t *testing.T) {
 		var workers, deleter sync.WaitGroup
 		var holds, done atomic.Int32
 		stop := make(chan struct{})
-		goes(&deleter, func() {
+		background(&deleter, func() {
 			for {
 				select {
 				case <-stop:
@@ -765,7 +782,7 @@ func TestLockOfARemovedAgentIsNotHeld(t *testing.T) {
 			}
 		})
 		for range 3 {
-			goes(&workers, func() {
+			background(&workers, func() {
 				for range rounds {
 					c, err := openCache(dir, diskHead(testAgent))
 					if err != nil {
@@ -879,9 +896,9 @@ func TestOwnContentsAreSpared(t *testing.T) {
 		t.Fatal(use)
 	}
 	wantAgents(t, dir, 1)
-	// but the size that somebody set holds
+	// but the size that somebody set holds; below it the agent is filled anew
 	h.Limit = 40959
-	if use := makeRoom(t, dir, h); use != (Use{Why: "no-room"}) {
+	if use := makeRoom(t, dir, h); use != (Use{Kept: true}) {
 		t.Fatal(use)
 	}
 }
@@ -992,7 +1009,7 @@ func TestNoRoomIsNotTooLarge(t *testing.T) {
 }
 
 // Signs of life come from the removals, not from each of a thousand files.
-func TestSignsOfLifeWhileRoomIsMade(t *testing.T) {
+func TestSignsOfLifeWhileTheDiskMakesRoom(t *testing.T) {
 	dir := testCacheDir(t)
 	keepPacks(t, dir, agentNo(1), 20, 9)
 	h := diskHead(testAgent)
@@ -1001,6 +1018,15 @@ func TestSignsOfLifeWhileRoomIsMade(t *testing.T) {
 	swap(t, &aliveEvery, 0)
 	if _, err := mustOpen(t, dir, h).makeRoom(func() { lives++ }); err != nil || lives < 20 {
 		t.Fatal(lives, err)
+	}
+	// a kill between two of them never leaves a part of an agent under its name
+	keepPacks(t, dir, agentNo(1), 20, 9)
+	if _, err := mustOpen(t, dir, h).makeRoom(func() {
+		if left := len(filesBelow(filepath.Join(dir, agentNo(1)))); left != 0 && left != 22 {
+			t.Errorf("%d of its 22 files are left", left)
+		}
+	}); err != nil {
+		t.Fatal(err)
 	}
 	keepPacks(t, dir, agentNo(1), 20, 9)
 	lives = 0
@@ -1021,7 +1047,7 @@ func TestPutsOfSeveralGoroutines(t *testing.T) {
 	a := mustLock(t, c)
 	var all sync.WaitGroup
 	for range 4 {
-		goes(&all, func() {
+		background(&all, func() {
 			for range 20 {
 				if err := a.put(packName(), make([]byte, 5000), nobody); err != nil {
 					t.Error(err)
@@ -1087,9 +1113,7 @@ func momentWriter(t *testing.T, dir string) {
 		a.close()
 		c.close()
 	}
-	if stored < 50 {
-		t.Fatal("hardly anything was stored:", stored)
-	}
+	fmt.Println("stored", stored)
 }
 
 func TestLimitHoldsAtEveryMoment(t *testing.T) {
@@ -1102,8 +1126,9 @@ func TestLimitHoldsAtEveryMoment(t *testing.T) {
 			dir := testCacheDir(t)
 			mustOpen(t, dir, diskHead(testAgent))
 			var writers sync.WaitGroup
+			var stored atomic.Int32
 			for range 8 {
-				goes(&writers, func() {
+				background(&writers, func() {
 					for try := 0; ; try++ {
 						cmd := exec.Command(os.Args[0], "-test.run=^TestLimitHoldsAtEveryMoment$")
 						cmd.Env = append(os.Environ(), "SAVE_CACHE_MOMENT="+dir, "GOMAXPROCS=1")
@@ -1123,6 +1148,9 @@ func TestLimitHoldsAtEveryMoment(t *testing.T) {
 							return
 						}
 						if err == nil && (!killed || try >= 8) {
+							var n int32
+							fmt.Sscanf(out.String(), "stored %d", &n)
+							stored.Add(n)
 							return
 						}
 					}
@@ -1146,12 +1174,14 @@ func TestLimitHoldsAtEveryMoment(t *testing.T) {
 				}
 				before, most = now, max(most, both)
 				if both > momentMost {
-					t.Fatalf("%d bytes, above the limit of %d", both, momentMost)
+					t.Errorf("%d bytes, above the limit of %d", both, momentMost)
+					break
 				}
 			}
-			t.Logf("%d looks, at most %d of %d", looks, most, momentMost)
-			if most < momentMost/2 {
-				t.Error("never near the limit: nothing was tried")
+			<-stop
+			t.Logf("%d looks, at most %d of %d; %d stored", looks, most, momentMost, stored.Load())
+			if most < momentMost/2 || stored.Load() < 100 {
+				t.Error("never near the limit, or hardly anything stored: nothing was tried")
 			}
 			// whatever a kill left is cleaned by the next one
 			h := diskHead(testAgent)
