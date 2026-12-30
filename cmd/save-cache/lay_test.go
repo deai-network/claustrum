@@ -585,6 +585,39 @@ func TestSignsOfLifeWhileTheStoreIsOpened(t *testing.T) {
 	}
 }
 
+// The engine reads long for what comes late in a save, and a long list takes its
+// time on a slow line: each frame that is taken is answered, so that the engine
+// can tell a program that waits from one that hangs.
+func TestLaySaysItLivesForEachFrameItTakes(t *testing.T) {
+	set(t, &lineEvery, 0)
+	l := listOf().file("a", "aaaa")
+	signs := func(listFrames, empty int) int {
+		useStore(t, newMemStore())
+		in := newInput().head(testHead())
+		gz := l.gz()
+		for i := range listFrames - 1 {
+			in.frame(frameList, gz[i:i+1])
+		}
+		in.list(gz[listFrames-1:])
+		for range empty {
+			in.frame(frameGiven, nil)
+		}
+		in.given(giveThe(l.list, map[Sum]string{sumOf("aaaa"): "aaaa"}))
+		code, _, back := layCmd(t, in)
+		if code != 0 {
+			t.Fatal(code, back)
+		}
+		return strings.Count(back, `{"at":`)
+	}
+	plain := signs(1, 0)
+	if n := signs(1, 3); n != plain+3 {
+		t.Error("signs of life for 3 empty frames:", n-plain)
+	}
+	if n := signs(4, 0); n != plain+3 {
+		t.Error("signs of life for 3 more frames of the list:", n-plain)
+	}
+}
+
 // badEnd is a store whose Finish fails too.
 type badEnd struct{ *memStore }
 

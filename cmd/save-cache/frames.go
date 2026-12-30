@@ -333,9 +333,9 @@ func (e *engine) head(cmd string, door bool) (Head, error) {
 	return parseHead(p, cmd, door)
 }
 
-// list reads one list, up to its end.
-func (e *engine) list() (List, error) {
-	f := &framed{e: e, data: frameList, last: frameListEnd}
+// list reads one list, up to its end. alive is called for each frame taken.
+func (e *engine) list(alive func()) (List, error) {
+	f := &framed{e: e, data: frameList, last: frameListEnd, alive: alive}
 	l, err := readList(f)
 	if err == nil {
 		_, err = io.Copy(io.Discard, f)
@@ -345,8 +345,12 @@ func (e *engine) list() (List, error) {
 
 // given reads what was asked for, a gzip tar, up to its "g": it has to be read
 // to its end (io.EOF) before the next is asked for. Signs of life are taken
-// here and give no bytes.
-func (e *engine) given() io.Reader { return &framed{e: e, data: frameGiven, last: frameGivenEnd} }
+// here and give no bytes. alive is called for each frame taken, for these too:
+// the engine may read for long before it has something to give, and only an
+// answer tells it that the program is still there.
+func (e *engine) given(alive func()) io.Reader {
+	return &framed{e: e, data: frameGiven, last: frameGivenEnd, alive: alive}
+}
 
 // untilClosed waits for the end of standard input, however long it takes.
 func (e *engine) untilClosed() error {
@@ -364,6 +368,7 @@ func (e *engine) untilClosed() error {
 type framed struct {
 	e          *engine
 	data, last byte
+	alive      func()
 	buf        []byte
 	done       bool
 	err        error
@@ -383,6 +388,7 @@ func (f *framed) Read(b []byte) (int, error) {
 			f.err = err
 		case typ == f.data:
 			f.buf = p
+			f.alive()
 		case typ == f.last && len(p) == 0:
 			f.done = true
 		default:

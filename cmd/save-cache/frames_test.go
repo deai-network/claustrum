@@ -219,12 +219,12 @@ func TestSilenceFromTheEngineIsBrokenOff(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(2 * silence)
-	got, err := io.ReadAll(e.given())
+	got, err := io.ReadAll(e.given(nobody))
 	if err != nil || string(got) != "ab" {
 		t.Fatalf("%q %v", got, err)
 	}
 	// and then nothing more
-	if _, err := io.ReadAll(e.given()); codeOf(err) != "broken-off" {
+	if _, err := io.ReadAll(e.given(nobody)); codeOf(err) != "broken-off" {
 		t.Fatal(err)
 	}
 }
@@ -233,12 +233,12 @@ func TestGivenIsReadUpToItsEndEachTime(t *testing.T) {
 	in := newInput().given([]byte("first")).frame(frameGiven, nil).given([]byte("second"))
 	e := newEngine(&in.Buffer)
 	for _, want := range []string{"first", "second"} {
-		got, err := io.ReadAll(e.given())
+		got, err := io.ReadAll(e.given(nobody))
 		if err != nil || string(got) != want {
 			t.Fatalf("%q %v", got, err)
 		}
 	}
-	if _, err := io.ReadAll(e.given()); codeOf(err) != "bad-input" {
+	if _, err := io.ReadAll(e.given(nobody)); codeOf(err) != "bad-input" {
 		t.Error("an end without g:", err)
 	}
 	if err := e.untilClosed(); err != nil {
