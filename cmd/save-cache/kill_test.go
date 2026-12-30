@@ -22,14 +22,15 @@ import (
 )
 
 // asProgram: this process is the program; the value is the change of the disk
-// at which it stops, 0: none.
+// at which it stops, 0: none; -1: none, and it is as its users have it.
 const asProgram = "SAVE_CACHE_STOPS_AT"
 
 func TestMain(m *testing.M) {
 	if at := os.Getenv(asProgram); at != "" {
-		n, _ := strconv.Atoi(at)
-		stopAt(n)
-		indexEvery = 2 // so that an index comes between packs
+		if n, _ := strconv.Atoi(at); n >= 0 {
+			stopAt(n)
+			indexEvery = 2 // so that an index comes between packs
+		}
 		main()
 	}
 	os.Exit(m.Run())

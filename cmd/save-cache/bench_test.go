@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -16,13 +17,17 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// processor is the processor time that this process has used.
-func processor(b *testing.B) time.Duration {
-	var u unix.Rusage
-	if err := unix.Getrusage(unix.RUSAGE_SELF, &u); err != nil {
-		b.Fatal(err)
+// processor is the processor time that this process has used, and those that it
+// started and that have ended.
+func processor(b *testing.B) (sum time.Duration) {
+	for _, who := range []int{unix.RUSAGE_SELF, unix.RUSAGE_CHILDREN} {
+		var u unix.Rusage
+		if err := unix.Getrusage(who, &u); err != nil {
+			b.Fatal(err)
+		}
+		sum += time.Duration(u.Utime.Nano() + u.Stime.Nano())
 	}
-	return time.Duration(u.Utime.Nano() + u.Stime.Nano())
+	return sum
 }
 
 // manyPacks puts packs of one byte into an agent's folder, as if they had been
@@ -85,7 +90,8 @@ func BenchmarkPut(b *testing.B) {
 }
 
 // BenchmarkSmallFiles stores 50,000 files of 1 KB and reads them again, straight
-// and through the door; both halves of the door run in this process.
+// and through the door, whose keeping half is a process of its own: what a round
+// trip between two processes costs doesn't show within one.
 func BenchmarkSmallFiles(b *testing.B) {
 	const files, size = 50_000, 1000
 	contents, sums := make([][]byte, files), make([]Sum, files)
@@ -140,16 +146,16 @@ func BenchmarkSmallFiles(b *testing.B) {
 					} else if dir == "" {
 						b.Skip("nothing was written")
 					}
-					s, end := ways[way](b, dir)
 					began := processor(b)
+					s, end := ways[way](b, dir)
 					b.StartTimer()
 					does.do(b, s)
 					if _, err := s.Finish(nobody); err != nil {
 						b.Fatal(err)
 					}
 					b.StopTimer()
-					took += processor(b) - began
 					end()
+					took += processor(b) - began
 					b.StartTimer()
 				}
 				b.ReportMetric(float64(took.Milliseconds())/float64(b.N), "cpu-ms/op")
@@ -161,14 +167,20 @@ func BenchmarkSmallFiles(b *testing.B) {
 // keepFor runs "keep" on the cache at dir and gives a store that goes through
 // its door.
 func keepFor(b *testing.B, dir string, h Head) (Store, func()) {
-	in, stdin := io.Pipe()
-	lines, out := io.Pipe()
 	socket := filepath.Join(shortDir(b), "d")
-	code := make(chan int, 1)
-	go func() {
-		code <- runProgram([]string{"keep", "--cache", dir, "--door", socket}, in, out, nil, io.Discard)
-		out.Close()
-	}()
+	keep := exec.Command(os.Args[0], "keep", "--cache", dir, "--door", socket)
+	keep.Env, keep.Stderr = append(os.Environ(), asProgram+"=-1"), os.Stderr
+	stdin, err := keep.StdinPipe()
+	if err != nil {
+		b.Fatal(err)
+	}
+	lines, err := keep.StdoutPipe()
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := keep.Start(); err != nil {
+		b.Fatal(err)
+	}
 	head := testHead()
 	head["token"], head["size"] = h.Token, h.Size
 	stdin.Write(newInput().head(head).Bytes())
@@ -183,8 +195,8 @@ func keepFor(b *testing.B, dir string, h Head) (Store, func()) {
 	return s, func() {
 		stdin.Close()
 		io.Copy(io.Discard, said)
-		if n := <-code; n != exitDone {
-			b.Fatal("keep ended with ", n)
+		if err := keep.Wait(); err != nil {
+			b.Fatal("keep ended with ", err)
 		}
 	}
 }
