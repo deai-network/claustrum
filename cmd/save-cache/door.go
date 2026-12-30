@@ -40,6 +40,9 @@ var (
 	// doorEvery is the least time between two signs of life of one request. A
 	// client that does not read is not filled up with them.
 	doorEvery = time.Second
+	// doorTaken is how long a sign of life or an answer may wait for the client
+	// to take it: a sign is given with the cache's lock held.
+	doorTaken = time.Second
 )
 
 const (
@@ -207,6 +210,7 @@ type peer struct {
 	c     net.Conn
 	mu    sync.Mutex // one frame at a time
 	still time.Time  // of the last sign of life of this request
+	gone  bool       // it was hung up on: nothing more is sent
 }
 
 func (p *peer) next() (byte, []byte, error) {
@@ -220,7 +224,27 @@ func (p *peer) next() (byte, []byte, error) {
 func (p *peer) send(typ byte, payload []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return writeFrame(p.c, typ, payload)
+	return p.write(typ, payload)
+}
+
+// write sends a frame; p.mu is held. Contents may wait for as long as the client
+// likes: "lay" takes none while tar is slow. Anything else it takes at once, or
+// it is hung up on for good, since half of the frame may have gone out.
+func (p *peer) write(typ byte, payload []byte) error {
+	if p.gone {
+		return errHangUp
+	}
+	var until time.Time
+	if typ != doorContent && typ != doorContentEnd {
+		until = time.Now().Add(doorTaken)
+	}
+	p.c.SetWriteDeadline(until)
+	err := writeFrame(p.c, typ, payload)
+	if err != nil {
+		p.gone = true
+		p.c.Close()
+	}
+	return err
 }
 
 // alive sends a sign of life; a client that is gone is seen at the next read.
@@ -229,7 +253,7 @@ func (p *peer) alive() {
 	defer p.mu.Unlock()
 	if time.Since(p.still) >= doorEvery {
 		p.still = time.Now()
-		writeFrame(p.c, doorStill, nil)
+		p.write(doorStill, nil)
 	}
 }
 

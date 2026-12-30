@@ -7,11 +7,16 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -150,4 +155,46 @@ func TestDeleteBeginsAgainWhenSomethingCame(t *testing.T) {
 	if _, err := os.Lstat(dir); came != 2 || !errors.Is(err, os.ErrNotExist) {
 		t.Fatal(came, err)
 	}
+}
+
+// All agents of a machine that dials in share one cache: a client that has the
+// token of one and takes no answers doesn't hold the others up.
+func TestClientThatReadsNothingHoldsNoOtherAgentUp(t *testing.T) {
+	swap(t, &doorTaken, 100*time.Millisecond)
+	swap(t, &doorEvery, 0)
+	swap(t, &aliveEvery, 0)
+	swap(t, &cacheWait, 2*time.Second)
+	dir := testCacheDir(t)
+	k := keepOn(t, dir, nil)
+	c, err := net.Dial("unix", k.socket)
+	must(t, err)
+	var talking sync.WaitGroup
+	background(&talking, func() {
+		writeFrame(c, doorToken, []byte(testToken))
+		for i := 0; ; i++ {
+			b := fmt.Sprint(i)
+			for _, f := range []struct {
+				typ     byte
+				payload []byte
+			}{{doorWrite, writeHead(sumOf(b), uint64(len(b)))}, {doorContent, []byte(b)}, {doorContentEnd, nil}, {doorDrop, nil}} {
+				if writeFrame(c, f.typ, f.payload) != nil {
+					return // hung up on
+				}
+			}
+		}
+	})
+	h := diskHead(agentNo(2))
+	h.Key, h.Size = testKey, 100<<20
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); {
+		s, err := openStore(dir, h, nobody)
+		if err != nil {
+			t.Error(err)
+			break
+		}
+		write(t, s, noise(rand.Uint64(), 1000))
+		finish(t, s)
+	}
+	c.Close()
+	talking.Wait()
+	k.end()
 }
