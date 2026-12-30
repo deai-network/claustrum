@@ -732,3 +732,10 @@ func TestKeeperThatIsWrongIsGivenUp(t *testing.T) {
 		}
 	}
 }
+
+// A list may name so many files, and all of them are named before one "D".
+func TestDoorTakesAsManyNamesAsAListHas(t *testing.T) {
+	if maxNamed != maxEntries {
+		t.Fatal(maxNamed, "names,", maxEntries, "entries")
+	}
+}

@@ -34,8 +34,9 @@ var (
 	doorTokenWait = 5 * time.Second
 	// doorAnswerAtMost is how long signs of life alone are waited through.
 	doorAnswerAtMost = time.Hour
-	// maxNamed is the checksums to keep that one "D" can have before it.
-	maxNamed = 1 << 20
+	// maxNamed is the checksums to keep that one "D" can have before it: as many
+	// as a list can name.
+	maxNamed = maxEntries
 	// doorEvery is the least time between two signs of life of one request. A
 	// client that does not read is not filled up with them.
 	doorEvery = time.Second
