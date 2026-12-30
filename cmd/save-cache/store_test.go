@@ -276,7 +276,7 @@ func TestDropRemovesWhatIsNotNamed(t *testing.T) {
 
 	s = testStore(t, files, 20<<20)
 	lives := 0
-	if err := s.Drop([]Sum{a, sumOf("never written")}, func() { lives++ }); err != nil {
+	if err := s.Drop([]Sum{a, sumOf("never written")}, true, func() { lives++ }); err != nil {
 		t.Fatal(err)
 	}
 	if !have(t, s, a) || have(t, s, b) || have(t, s, big) {
@@ -325,7 +325,7 @@ func TestDeadPartsNeverPushOthersOut(t *testing.T) {
 				contents = append(contents, b)
 				keep = append(keep, sha256.Sum256(b))
 			}
-			if err := s.Drop(keep, nobody); err != nil {
+			if err := s.Drop(keep, true, nobody); err != nil {
 				t.Fatal(err)
 			}
 			if _, packed := files.packs(); packed > size+size/4+floor {
@@ -359,7 +359,7 @@ func TestSizeALittleTooSmallDoesNotLoop(t *testing.T) {
 	var stored int
 	for round := range 3 {
 		s := testStore(t, files, 9_800_000)
-		if err := s.Drop(keep, nobody); err != nil {
+		if err := s.Drop(keep, true, nobody); err != nil {
 			t.Fatal(err)
 		}
 		full := false

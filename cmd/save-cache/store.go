@@ -47,8 +47,10 @@ type Store interface {
 	// return before r is read to its end; a caller that needs the rest of r
 	// reads it itself.
 	Write(sum Sum, size int64, alive func(), r io.Reader) error
-	// Drop removes everything of this agent that keep doesn't name.
-	Drop(keep []Sum, alive func()) error
+	// Drop removes everything of this agent that keep doesn't name. anew: when
+	// what stays has too many dead parts, all of it may go, since the caller can
+	// write all of keep again.
+	Drop(keep []Sum, anew bool, alive func()) error
 	// Finish ends the session with the store: nothing is called after it. Kept
 	// and Why of its Use are the store's (the numbers are cache.use's).
 	Finish(alive func()) (Use, error)

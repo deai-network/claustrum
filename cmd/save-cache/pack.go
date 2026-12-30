@@ -421,7 +421,7 @@ func (s *packStore) Read(sum Sum, alive func(), w io.Writer) error {
 	return nil
 }
 
-func (s *packStore) Drop(keep []Sum, alive func()) error {
+func (s *packStore) Drop(keep []Sum, anew bool, alive func()) error {
 	s.alive = alive
 	if err := s.flush(); err != nil {
 		return err
@@ -452,12 +452,12 @@ func (s *packStore) Drop(keep []Sum, alive func()) error {
 		}
 	}
 	// too much of it dead: all of it goes, and is filled anew. Not where nothing
-	// new may be written.
+	// new may be written, or where not all of it can be read again.
 	taken, err := s.agent.taken()
 	if err != nil {
 		return err
 	}
-	if s.why == "" && taken-deadFloor > s.size && taken-deadFloor-s.size > s.size/4 {
+	if anew && s.why == "" && taken-deadFloor > s.size && taken-deadFloor-s.size > s.size/4 {
 		if err := s.agent.clear(); err != nil {
 			return err
 		}

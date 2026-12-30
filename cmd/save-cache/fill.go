@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"path"
+	"slices"
 
 	"golang.org/x/sys/unix"
 )
@@ -16,6 +17,7 @@ func runFill(r *run, h Head) error {
 	lists := make([]List, len(h.Parts))
 	var named []Sum // what some list names, each once
 	seen := map[Sum]bool{}
+	awake := map[Sum]bool{} // named by a part that can be read
 	for i := range lists {
 		l, err := r.in.list()
 		if err != nil {
@@ -27,6 +29,9 @@ func runFill(r *run, h Head) error {
 				return badInput("the list names a path outside its folder")
 			}
 			l[j].Path = p
+			if e.Kind == 'f' && h.Parts[i].At != nil {
+				awake[e.Sum] = true
+			}
 			if e.Kind == 'f' && !seen[e.Sum] {
 				seen[e.Sum] = true
 				named = append(named, e.Sum)
@@ -46,12 +51,24 @@ func runFill(r *run, h Head) error {
 	if err != nil {
 		return err
 	}
-	// what no list names goes first: the save is committed, and an agent that
-	// rewrote much needs no room for old and new together
-	if err := store.Drop(named, alive); err != nil {
+	// contents that only a member that sleeps has can't be read again
+	var asleep []Sum
+	for _, sum := range named {
+		if !awake[sum] {
+			asleep = append(asleep, sum)
+		}
+	}
+	there, err := store.Have(asleep)
+	if err != nil {
 		return err
 	}
-	there, err := store.Have(named)
+	anew := !slices.Contains(there, true)
+	// what no list names goes first: the save is committed, and an agent that
+	// rewrote much needs no room for old and new together
+	if err := store.Drop(named, anew, alive); err != nil {
+		return err
+	}
+	there, err = store.Have(named)
 	if err != nil {
 		return err
 	}

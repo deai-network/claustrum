@@ -350,11 +350,11 @@ func (s brokenStore) Write(sum Sum, size int64, alive func(), r io.Reader) error
 	return s.memStore.Write(sum, size, alive, r)
 }
 
-func (s brokenStore) Drop(keep []Sum, alive func()) error {
+func (s brokenStore) Drop(keep []Sum, anew bool, alive func()) error {
 	if err := s.fail("drop"); err != nil {
 		return err
 	}
-	return s.memStore.Drop(keep, alive)
+	return s.memStore.Drop(keep, anew, alive)
 }
 
 func (s brokenStore) Finish(alive func()) (Use, error) {

@@ -46,12 +46,16 @@ const (
 	doorFull       byte = 'f' // no room
 	doorWrong      byte = 'w' // not what the checksum says
 	doorName       byte = 'N' // checksums to keep
-	doorDrop       byte = 'D' // what wasn't named goes
+	doorDrop       byte = 'D' // what wasn't named goes; with dropKeeps, begin nothing anew
 	doorDropped    byte = 'd'
 	doorFinish     byte = 'F'
 	doorUse        byte = 'e' // a Use, JSON
 	doorStill      byte = 's' // empty, "still at work", before any answer
 )
+
+// dropKeeps is the one byte that a doorDrop may have: what stays can't all be
+// read again.
+const dropKeeps = 1
 
 // silence is how long the program waits for a byte of the engine.
 var silence = 60 * time.Second

@@ -128,11 +128,11 @@ with the token is served at a time.
 | `Q`: up to 8,192 checksums | `q`: a byte each, 1 there, 0 not |
 | `R`: a checksum | `C`… `c`: the contents; or `x`: gone or damaged, always before the first `C` |
 | `W`: checksum, size in 8 bytes; then `C`… `c` | `k` kept, `f` no room, `w` not what the checksum says |
-| `N`: up to 8,192 checksums to keep, repeated, at most 2,000,000 in all; then `D`: what wasn't named goes | `d` |
+| `N`: up to 8,192 checksums to keep, repeated, at most 2,000,000 in all; then `D`: what wasn't named goes. `D` is empty, or has one byte 1: what stays can't all be read again, so nothing is begun anew | `d` |
 | `F`: the end | `e`: `used`, `agents`, `kept`, `why` as JSON |
 
 Before any answer `s`, empty, may come any number of times: still at work. After a
-failure `keep` hangs up. A client that is silent after its token isn't hung up on; its
+failure, and at a frame, a length or a byte that isn't in the table, `keep` hangs up. A client that is silent after its token isn't hung up on; its
 place ends with `keep`. But it has to take what it is told: a sign of life or an answer
 that it doesn't take within a second ends the connection for good, since the cache's lock
 may be held at that moment. Contents wait for as long as it likes. The socket isn't put in place of anything that is there.
@@ -200,7 +200,8 @@ was last used, and the sizes and times of its packs.
   case does another agent go for it.
 - One agent takes at most `size` + `size`/2 + 64 MiB, never more than `limit`.
 - When after a drop its packs are above `size` + `size`/4 + 64 MiB, dead parts included,
-  its contents are removed and filled anew.
+  its contents are removed and filled anew; not when a part with `at` null names some that
+  are there, since those can't be read again.
 - When nothing more may go: `no-room`. When `free` would not stay free, or the disk
   refuses: `disk-full`, and nobody goes for that. What is stored stays.
 - An index that finds no room inside the limit takes the newest pack of its session with it,

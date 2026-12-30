@@ -262,3 +262,64 @@ func TestLayGoesOnWithoutTheCache(t *testing.T) {
 		}
 	}
 }
+
+// Too many dead parts: the contents are filled anew, unless a member that sleeps
+// has some there, which nobody can read again.
+func TestFillingAnewSparesTheSleepingMember(t *testing.T) {
+	smallFloor(t, 0)
+	for _, door := range []bool{false, true} {
+		for _, sleeps := range []string{"", "alone", "the same is awake"} {
+			what := fmt.Sprintf("door %v, sleeps %q", door, sleeps)
+			dir, folder := testCacheDir(t), t.TempDir()
+			sleeping := string(noise(99, 300_000))
+			awake := func(from uint64) *listBuilder {
+				l := listOf()
+				for i := range uint64(10) {
+					// the first stays and shares its pack with what doesn't
+					b := string(noise(from*min(i, 1)+i, 300_000))
+					put(t, filepath.Join(folder, "awake", fmt.Sprint(i)), b)
+					l.file(fmt.Sprint(i), b)
+				}
+				return l
+			}
+			put(t, filepath.Join(folder, "asleep", "f"), sleeping)
+			fill := func(at any, l *listBuilder) fillEnd {
+				t.Helper()
+				head := testHead()
+				head["size"] = 2_500_000 // less than they take: a quarter more is too much
+				args := []string{"--cache", dir}
+				if door {
+					k := keepOn(t, dir, map[string]any{"size": 2_500_000})
+					defer k.end()
+					args, head = k.args(), doorHead()
+				}
+				head["parts"] = []map[string]any{{"at": "awake"}, {"at": at}}
+				in := newInput().head(head).list(l.gz()).list(listOf().file("f", sleeping).gz())
+				code, out, _ := runCmd(in, append([]string{"fill", "--folder", folder}, args...)...)
+				var line struct{ End fillEnd }
+				if must(t, json.Unmarshal([]byte(out), &line)); code != exitDone || !line.End.Kept {
+					t.Fatal(what, code, out)
+				}
+				return line.End
+			}
+			fill("asleep", awake(1000))
+			l := awake(2000)
+			at := any("asleep")
+			if sleeps != "" {
+				at = nil
+			}
+			if sleeps == "the same is awake" {
+				put(t, filepath.Join(folder, "awake", "too"), sleeping)
+				l.file("too", sleeping)
+			}
+			read := fill(at, l).ReadBytes
+			// anew: also the file that was there already is read
+			if anew := read >= 3_000_000; anew != (sleeps != "alone") {
+				t.Errorf("%s: read %d", what, read)
+			}
+			if have := haveOnDisk(t, dir, sleeping); !have[0] {
+				t.Errorf("%s: what it had is gone", what)
+			}
+		}
+	}
+}

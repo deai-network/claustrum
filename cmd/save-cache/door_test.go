@@ -207,7 +207,7 @@ func TestSameAnswersAsWithoutDoor(t *testing.T) {
 		say("gone", s.Read(sumOf("never"), alive, io.Discard))
 		say("damaged", s.Read(sumOf("one"), alive, io.Discard))
 		keep := append(make([]Sum, 10000), sumOf("two"))
-		say("drop", s.Drop(keep, alive))
+		say("drop", s.Drop(keep, true, alive))
 		have, err = s.Have([]Sum{sumOf("two"), sumOf(long)})
 		say("after", have, err, "lives", lives)
 		use, err := s.Finish(alive)
@@ -439,6 +439,7 @@ func TestDoorHangsUpOnWhatHasNoPlace(t *testing.T) {
 		"long R":             {{doorRead, 33}},
 		"short W":            {{doorWrite, 39}},
 		"D with something":   {{doorDrop, 1}},
+		"D with too much":    {{doorDrop, 2}},
 		"F with something":   {{doorFinish, 1}},
 		"too many to keep":   {{doorName, 32 * 3}, {doorName, 32 * 2}},
 		"odd names":          {{doorName, 5}},
@@ -680,7 +681,7 @@ func TestSignOfLifeBeforeAnAnswerIsNoAnswer(t *testing.T) {
 	if err := s.Read(Sum{}, alive, io.Discard); !errors.Is(err, ErrGone) || lives != 2 {
 		t.Error(err, lives)
 	}
-	if err := s.Drop([]Sum{{}}, alive); err != nil || lives != 4 {
+	if err := s.Drop([]Sum{{}}, false, alive); err != nil || lives != 4 {
 		t.Error(err, lives)
 	}
 	if use, err := s.Finish(alive); err != nil || use != (Use{Used: 5, Agents: 1, Kept: true}) || lives != 6 {
