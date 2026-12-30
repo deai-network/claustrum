@@ -50,6 +50,22 @@ shares no code with the sandbox, and the sandbox's scope above doesn't change by
 - Every command prints one line of JSON (`main.go`); callers go by the codes.
 - Tests run against a fake Docker (`fake_test.go`), never a real one.
 
+## save-cache
+
+`cmd/save-cache` is a third program; it shares no code with the sandbox or the gate.
+It keeps the contents of saved files, encrypted, in a cache folder of the account.
+
+- The cache costs time when it fails, never work: what is read from it is checked,
+  and a failure is one line with a code (`main.go`).
+- The key comes on standard input: never an argument, an environment variable, a
+  file or an error text.
+- On the disk no file name and no readable text; texts name no path below the
+  cache's folder.
+- `--cache` takes only a folder `optio-save-cache/<32 hex>`.
+- Go's own library and `golang.org/x/sys`, nothing else.
+- Tests use `kit_test.go` (a store in memory, a builder for lists, the engine's
+  input) and folders of their own.
+
 ## License
 
 Apache-2.0.
