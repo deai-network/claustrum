@@ -92,14 +92,16 @@ var storeDisk = func(dir string, h Head, alive func()) (*agentStore, error) {
 		return nil, err
 	}
 	room, err := c.makeRoom(alive)
+	var a *agentDir
+	if err == nil {
+		a, err = c.lockAgent(agentWait)
+	}
 	if err != nil {
+		c.close()
 		return nil, err
 	}
-	a, err := c.lockAgent(agentWait)
-	if err != nil {
-		return nil, err
-	}
-	return &agentStore{files: a, cache: c.name(), room: room, use: c.use, close: a.close}, nil
+	closeBoth := func() { a.close(); c.close() }
+	return &agentStore{files: a, cache: c.name(), room: room, use: c.use, close: closeBoth}, nil
 }
 
 // open makes the store of the head's agent on this disk.

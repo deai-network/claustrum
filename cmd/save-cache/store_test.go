@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math/rand/v2"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -540,5 +541,34 @@ func TestBusyIsPassedOn(t *testing.T) {
 	fakeDisk(t, nil, Use{}, errBusy)
 	if _, err := openStore("", Head{Agent: testAgent, Key: testKey}, nobody); !errors.Is(err, errBusy) {
 		t.Fatal(err)
+	}
+}
+
+func openFiles(t *testing.T) int {
+	t.Helper()
+	names, err := os.ReadDir("/proc/self/fd")
+	must(t, err)
+	return len(names)
+}
+
+// "keep" opens the store anew after each end: nothing may stay open.
+func TestStoreLeavesNothingOpen(t *testing.T) {
+	dir := testCacheDir(t)
+	swap(t, &agentWait, 0)
+	h := diskHead(testAgent)
+	h.Key = testKey
+	before := openFiles(t)
+	s, err := openStore(dir, h, nobody)
+	must(t, err)
+	during := openFiles(t)
+	if _, err := openStore(dir, h, nobody); !errors.Is(err, errBusy) {
+		t.Fatal(err)
+	}
+	if n := openFiles(t); n != during {
+		t.Errorf("a busy agent leaves %d open", n-during)
+	}
+	finish(t, s)
+	if n := openFiles(t); n != before {
+		t.Errorf("the end of the store leaves %d open", n-before)
 	}
 }
