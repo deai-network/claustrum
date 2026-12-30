@@ -342,9 +342,19 @@ func randomChanges(t *testing.T, seed uint64) map[string]int {
 // stretches is every row of 8 bytes in what must not be read on the disk.
 type stretches map[uint64]string
 
-func (s stretches) add(what string, secret []byte) {
+// add takes no row that repeats its first 4 bytes or fewer: random bytes unpack
+// to such a row by chance, as one letter and "that again" is a few bits. A
+// sealed file did so for 8 times the same letter once in some 500 files.
+func (s stretches) add(t *testing.T, what string, secret []byte) {
+	t.Helper()
 	for i := 0; i+8 <= len(secret); i++ {
-		s[binary.LittleEndian.Uint64(secret[i:])] = what
+		row := secret[i : i+8]
+		for n := 1; n <= 4; n++ {
+			if bytes.Equal(row[n:], row[:8-n]) {
+				t.Fatalf("%s: %q can be found by chance", what, row)
+			}
+		}
+		s[binary.LittleEndian.Uint64(row)] = what
 	}
 }
 
@@ -390,7 +400,7 @@ func TestNothingReadable(t *testing.T) {
 	files := map[string]string{
 		"private-letters/to-somebody.txt": text.String(), "holiday-pictures.bin": string(noise(1, 50_000)),
 		// no zeros: the disk has those in a file whose room is set aside
-		"all-the-same.dat": strings.Repeat("=", 70_000), "short-note": "eight or a few more",
+		"all-the-same.dat": strings.Repeat("the same again, ", 5000), "short-note": "eight or a few more",
 	}
 	folder := tree(t, files)
 	k := &killing{folder: folder, before: testCacheDir(t), list: folderList(t, folder)}
@@ -399,17 +409,17 @@ func TestNothingReadable(t *testing.T) {
 	secret := stretches{}
 	for name, contents := range files {
 		sum := sumOf(contents)
-		secret.add("contents", []byte(contents))
-		secret.add("a checksum", sum[:])
-		secret.add("a checksum", []byte(hex.EncodeToString(sum[:])))
+		secret.add(t, "contents", []byte(contents))
+		secret.add(t, "a checksum", sum[:])
+		secret.add(t, "a checksum", []byte(hex.EncodeToString(sum[:])))
 		for step := range strings.SplitSeq(name, "/") {
-			secret.add("a name", []byte(step))
+			secret.add(t, "a name", []byte(step))
 		}
 	}
-	secret.add("the key", testKey)
-	secret.add("the key", []byte(hex.EncodeToString(testKey)))
-	secret.add("the key", []byte(base64.StdEncoding.EncodeToString(testKey)))
-	secret.add("the index", []byte(`"files":`))
+	secret.add(t, "the key", testKey)
+	secret.add(t, "the key", []byte(hex.EncodeToString(testKey)))
+	secret.add(t, "the key", []byte(base64.StdEncoding.EncodeToString(testKey)))
+	secret.add(t, "the index", []byte(`"files":`))
 
 	fill := func(dir string) {
 		if got := fillFrom(t, here, []string{"--cache", dir}, k.head, k.list, folder); got.code != exitDone || !got.end.Kept {
@@ -455,7 +465,13 @@ func TestNothingReadable(t *testing.T) {
 	// that the looking finds something
 	put(t, filepath.Join(filled, testAgent, "p-1"), "xxx"+text.String()[1000:1008]+"xxx")
 	put(t, filepath.Join(filled, testAgent, "short-note"), "")
-	if all := secret.found(t, filled); len(all) != 2 {
+	var packed bytes.Buffer
+	w, err := flate.NewWriter(&packed, flate.BestSpeed)
+	must(t, err)
+	w.Write([]byte(files["all-the-same.dat"]))
+	must(t, w.Close())
+	put(t, filepath.Join(filled, testAgent, "p-2"), string(noise(2, headLen))+packed.String()[:packed.Len()/2])
+	if all := secret.found(t, filled); len(all) != 3 {
 		t.Error("found", all)
 	}
 }
