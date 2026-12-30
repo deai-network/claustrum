@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"cmp"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -84,7 +85,8 @@ func contentsSize(l List) (n int64) {
 // giveFrom is what the engine answers with, read from the folder.
 func giveFrom(root string, entries List) ([]byte, error) {
 	var out bytes.Buffer
-	w := tar.NewWriter(&out)
+	z, _ := gzip.NewWriterLevel(&out, gzip.BestSpeed)
+	w := tar.NewWriter(z)
 	for _, e := range entries {
 		h := &tar.Header{Typeflag: tar.TypeFifo, Name: e.Path, Mode: 0o600, Format: tar.FormatGNU}
 		var b []byte
@@ -102,7 +104,8 @@ func giveFrom(root string, entries List) ([]byte, error) {
 			return nil, err
 		}
 	}
-	return gzipOf(out.Bytes()), w.Close()
+	err := errors.Join(w.Close(), z.Close())
+	return out.Bytes(), err
 }
 
 // wanted is the positions that a "want" names.
@@ -364,11 +367,14 @@ func wantNothingUnnamed(t *testing.T, what, dir string) {
 		must(t, err)
 		files.files[name] = b
 	}
+	if len(there) == 0 {
+		return // nothing was ever stored
+	}
 	s := &packStore{agent: files, cache: filepath.Base(dir), owner: testAgent, key: testKey, alive: nobody}
 	s.forgetAll()
 	index, err := open(testKey, s.sealedAs("index", indexName), files.files[indexName])
 	if err != nil || !s.decodeIndex(index) {
-		t.Fatalf("%s: the index doesn't open: %v", what, err)
+		t.Fatalf("%s: the index doesn't open: %v; there is %v", what, err, there)
 	}
 	named := append(slices.Collect(maps.Keys(s.packs)), indexName)
 	slices.Sort(named)

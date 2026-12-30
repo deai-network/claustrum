@@ -16,11 +16,13 @@ import (
 )
 
 const (
-	packSize   = 4 << 20 // contents in one pack, and the longest piece
-	packers    = 4       // packs that are packed and sealed at once
-	keptOpen   = 8       // opened packs that stay in memory
-	indexEvery = 64      // packs after which the index is written
+	packSize = 4 << 20 // contents in one pack, and the longest piece
+	packers  = 4       // packs that are packed and sealed at once
+	keptOpen = 8       // opened packs that stay in memory
 )
+
+// indexEvery is the packs after which the index is written.
+var indexEvery = 64
 
 // deadFloor: an agent's packs may be size + size/4 + deadFloor, dead parts
 // included, before its contents are filled anew.
