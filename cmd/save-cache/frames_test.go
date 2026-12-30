@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -337,5 +338,24 @@ func TestAFrameWithItsOwnSmallLimit(t *testing.T) {
 	writeFrame(&buf, doorToken, make([]byte, maxTokenFrame+1))
 	if _, _, err := readFrameMax(&buf, maxTokenFrame); codeOf(err) != "bad-input" {
 		t.Error("too long for the first frame:", err)
+	}
+}
+
+// JSON can't carry a name that isn't UTF-8: it comes as U+FFFD, which would
+// name another folder.
+func TestAPathInTheHeadThatIsNotUTF8IsBadInput(t *testing.T) {
+	head := `{"v":1,"agent":"` + testAgent + `","size":1,"key":"` + base64.StdEncoding.EncodeToString(testKey) + `",`
+	for _, more := range []string{
+		`"parts":[{"at":"a\udcffb"}]}`, "\"parts\":[{\"at\":\"a\xffb\"}]}",
+		`"parts":[],"for":"/a\udcff"}`, "\"parts\":[],\"for\":\"/a\xff\"}",
+	} {
+		in := newInput().frame(frameHead, []byte(head+more))
+		if _, err := newEngine(&in.Buffer).head("fill", false); codeOf(err) != "bad-input" {
+			t.Errorf("%q: %v", more, err)
+		}
+	}
+	in := newInput().frame(frameHead, []byte(head+`"parts":[{"at":"ünï/ő"}],"for":"/é"}`))
+	if h, err := newEngine(&in.Buffer).head("fill", false); err != nil || *h.Parts[0].At != "ünï/ő" || h.For != "/é" {
+		t.Error(h, err)
 	}
 }

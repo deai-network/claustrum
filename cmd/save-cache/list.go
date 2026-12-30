@@ -28,6 +28,12 @@ type Entry struct {
 // List is a save's list, in archive order; "want" names positions in it.
 type List []Entry
 
+// What a list unpacks to isn't limited by the frames: a field and the number of
+// entries are, before they are stored.
+const maxField = 64 << 10
+
+var maxEntries = 2_000_000
+
 // readList reads the list for the program from its gzip bytes: gzip over
 // fields, each ended by NUL: "1"; for each entry kind, mode, size, mtime, uid,
 // gid, user, group, path, target, sha256 (numbers decimal, what is missing
@@ -37,7 +43,7 @@ func readList(r io.Reader) (List, error) {
 	if err != nil {
 		return nil, badList(err)
 	}
-	f := &fields{r: bufio.NewReader(z)}
+	f := &fields{r: bufio.NewReaderSize(z, maxField+1)} // and its NUL
 	if f.next() != "1" {
 		return nil, f.failed()
 	}
@@ -47,7 +53,7 @@ func readList(r io.Reader) (List, error) {
 		if kind == "end" {
 			break
 		}
-		if len(kind) != 1 || !strings.Contains("fdlho", kind) {
+		if len(kind) != 1 || !strings.Contains("fdlho", kind) || len(list) >= maxEntries {
 			return nil, f.failed()
 		}
 		e := Entry{Kind: kind[0]}
@@ -89,12 +95,12 @@ func (f *fields) next() string {
 	if f.err != nil {
 		return ""
 	}
-	s, err := f.r.ReadString(0)
+	s, err := f.r.ReadSlice(0) // bufio.ErrBufferFull: the field is too long
 	if err != nil {
 		f.err = err
 		return ""
 	}
-	return s[:len(s)-1]
+	return string(s[:len(s)-1])
 }
 
 func (f *fields) number() int64 {

@@ -2,9 +2,12 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
+	"io"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -97,4 +100,53 @@ func TestListWithoutItsEndIsBadInput(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+}
+
+func TestListFieldOrEntriesTooManyIsBadInput(t *testing.T) {
+	name := strings.Repeat("n", 64<<10)
+	if l, err := readList(bytes.NewReader(listOf().file(name, "x").gz())); err != nil || l[0].Path != name {
+		t.Fatal("a field of 64 KiB:", err)
+	}
+	if _, err := readList(bytes.NewReader(listOf().file(name+"n", "x").gz())); codeOf(err) != "bad-input" {
+		t.Error("a field over 64 KiB:", err)
+	}
+	// a field without end is refused after 64 KiB, not read to its end
+	endless := &countingReader{r: bytes.NewReader(gzipNothing(append([]byte("1\x00"), bytes.Repeat([]byte("n"), 4<<20)...)))}
+	if _, err := readList(endless); codeOf(err) != "bad-input" || endless.n > 1<<20 {
+		t.Error("an endless field:", err, endless.n)
+	}
+
+	if maxEntries != 2_000_000 {
+		t.Fatal("the limit is", maxEntries)
+	}
+	old := maxEntries
+	t.Cleanup(func() { maxEntries = old })
+	maxEntries = 3
+	if l, err := readList(bytes.NewReader(listOf().dir("a").dir("b").dir("c").gz())); err != nil || len(l) != 3 {
+		t.Fatal(err)
+	}
+	if _, err := readList(bytes.NewReader(listOf().dir("a").dir("b").dir("c").dir("d").gz())); codeOf(err) != "bad-input" {
+		t.Error("one entry too many:", err)
+	}
+}
+
+// gzipNothing is data in gzip's form without packing, so that the bytes read
+// tell how far the reader got.
+func gzipNothing(data []byte) []byte {
+	var out bytes.Buffer
+	w, _ := gzip.NewWriterLevel(&out, gzip.NoCompression)
+	w.Write(data)
+	w.Close()
+	return out.Bytes()
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.n += n
+	return n, err
 }
