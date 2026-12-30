@@ -26,7 +26,7 @@ type Use struct {
 	Used   int64  `json:"used"`   // bytes the whole cache takes
 	Agents int    `json:"agents"` // agents that are in it
 	Kept   bool   `json:"kept"`   // this agent's contents are kept
-	Why    string `json:"why"`    // if not: "too-large", "no-room" or "disk-full"; else ""
+	Why    string `json:"why"`    // if not: "too-large", "no-room", "disk-full" or "failed"; else ""
 }
 
 // Store holds one agent's contents. "lay" and "fill" use it without knowing

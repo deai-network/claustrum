@@ -77,7 +77,7 @@ at most 2,000,000 entries. Absolute paths and `..` are refused.
 - `{"at":12}`: a sign of life, from the work itself.
 - `{"end":{"cache_bytes","server_bytes","thrown","used","agents","kept","why"}}`.
   `thrown`: stored files found damaged. When `kept` is false, `why` is `too-large`,
-  `no-room` or `disk-full`; the archive is right all the same.
+  `no-room`, `disk-full` or `failed`; the archive is right all the same.
 
 The last line comes before the archive's end is written. So what follows it on the same
 way is `tar`'s, and a command that ended without such a line has failed.
@@ -88,7 +88,13 @@ their own mode and time. An owner's name above 31 bytes is left out. A file is o
 full before its header goes out, and compared with its checksum as it passes; a file that
 is wrong leaves the archive without its end, so `tar` fails too.
 
-What was given is put into the cache as it passes.
+What was given is put into the cache as it passes. When the cache itself fails after the
+program has begun with the list's files (it was deleted, its lock is held for too long, the
+disk gives an error), `lay` doesn't use it any more: the engine is asked for what the cache
+would have given, and the end says `kept` false, `why` `failed`. When the last bookkeeping
+failed, `used` and `agents` are 0: nothing was counted. The codes `io` and `busy` are for a
+cache that fails before that. A `delete` never waits for a `lay` and never says `busy`; a `lay`
+that runs beside it goes on without the cache in this way.
 
 Both sides count silence only while they wait for the other, and give up after 60 s
 without a byte (`broken-off`).

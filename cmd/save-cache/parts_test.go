@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"net"
 	"os"
@@ -197,4 +198,67 @@ func TestClientThatReadsNothingHoldsNoOtherAgentUp(t *testing.T) {
 	c.Close()
 	talking.Wait()
 	k.end()
+}
+
+// before is a store that something happens to before its first call of a kind.
+type before struct {
+	Store
+	read, write func()
+}
+
+func (b *before) Read(sum Sum, alive func(), w io.Writer) error {
+	b.read()
+	b.read = nobody
+	return b.Store.Read(sum, alive, w)
+}
+
+func (b *before) Write(sum Sum, size int64, alive func(), r io.Reader) error {
+	b.write()
+	b.write = nobody
+	return b.Store.Write(sum, size, alive, r)
+}
+
+// A cache that is deleted, or held by another for too long, while a "lay" is at
+// work: it goes on without the cache.
+func TestLayGoesOnWithoutTheCache(t *testing.T) {
+	swap(t, &cacheWait, 200*time.Millisecond)
+	folder := tree(t, map[string]string{"a": string(noise(1, 5_000_000)), "b": string(noise(2, 5_000_000)), "c": "small"})
+	l := folderList(t, folder)
+	for _, full := range []bool{false, true} {
+		for _, what := range []string{"deleted", "held"} {
+			dir := testCacheDir(t)
+			args := []string{"--cache", dir}
+			if full {
+				fillFrom(t, here, args, headFor(l), l, folder)
+			}
+			happens := func() {
+				if what == "deleted" {
+					must(t, deleteCache(dir))
+					return
+				}
+				fd, err := mustOpen(t, dir, diskHead(testAgent)).lock(false, nobody)
+				must(t, err)
+				t.Cleanup(func() { unix.Close(fd) })
+			}
+			real := storeFor
+			storeFor = func(r *run, h Head, alive func()) (Store, error) {
+				s, err := real(r, h, alive)
+				return &before{s, happens, happens}, err
+			}
+			got := layFrom(t, here, args, headFor(l), l, folder)
+			storeFor = real
+			name := fmt.Sprintf("full %v, %s", full, what)
+			if got.code != exitDone || got.end == nil {
+				t.Errorf("%s: %d %v", name, got.code, got.failed)
+				continue
+			}
+			wantArchive(t, name, got.archive, l)
+			if !(full && what == "held") && (got.end.Kept || got.end.Why != "failed") {
+				t.Errorf("%s: %+v", name, got.end)
+			}
+			if _, err := os.Lstat(dir); what == "deleted" && err == nil {
+				t.Errorf("%s: the cache is there again", name)
+			}
+		}
+	}
 }

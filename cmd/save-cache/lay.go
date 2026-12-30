@@ -21,6 +21,9 @@ import (
 //
 // Every file is compared with its checksum as it passes. Whatever is wrong with
 // it, the archive then never gets its end, so tar fails too.
+//
+// A store that fails once something was asked for is no failure: the rest comes
+// from the engine, and the end says that it isn't kept ("failed").
 func runLay(r *run, h Head) error {
 	list, err := r.in.list()
 	if err != nil {
@@ -38,11 +41,13 @@ func runLay(r *run, h Head) error {
 	err = l.members()
 	// also after a failure: what was given so far is kept
 	use, finishErr := l.store.Finish(l.alive)
-	if err == nil {
-		err = finishErr
-	}
 	if err != nil {
 		return err
+	}
+	if finishErr != nil {
+		use = Use{Why: "failed"} // nothing was counted
+	} else if l.lost && use.Kept {
+		use.Kept, use.Why = false, "failed"
 	}
 	if err := l.out.flush(); err != nil {
 		return err
@@ -63,6 +68,7 @@ type laying struct {
 	out   *tarOut
 	pos   int          // the entry at work, for the signs of life
 	gone  map[Sum]bool // found damaged in the cache
+	lost  bool         // the store failed: it isn't asked again
 	end   layEnd
 }
 
@@ -210,12 +216,12 @@ func (l *laying) have() (map[Sum]bool, error) {
 	return there, nil
 }
 
-// kept writes a file from the cache; false: it turned out damaged, and nothing
-// was written.
+// kept writes a file from the cache; false: the cache doesn't give it, and
+// nothing was written.
 func (l *laying) kept(i int) (bool, error) {
 	l.pos = i
 	e := l.list[i]
-	if l.gone[e.Sum] {
+	if l.lost || l.gone[e.Sum] {
 		return false, nil
 	}
 	w := newFileOut(l, e)
@@ -226,6 +232,9 @@ func (l *laying) kept(i int) (bool, error) {
 	case errors.Is(err, ErrGone) && !w.begun:
 		l.gone[e.Sum] = true
 		l.end.Thrown++
+		return false, nil
+	case err != nil && !w.begun:
+		l.lost = true
 		return false, nil
 	case err != nil:
 		return false, err
@@ -288,9 +297,13 @@ func (l *laying) givenFile(e Entry, size int64, r io.Reader) error {
 		return errOther
 	}
 	through := &passing{r: r, w: newFileOut(l, e)}
-	storeErr := l.store.Write(e.Sum, e.Size, l.alive, through)
+	if !l.lost {
+		err := l.store.Write(e.Sum, e.Size, l.alive, through)
+		// when it is the file that is wrong, that shows below
+		l.lost = err != nil && !errors.Is(err, ErrFull)
+	}
 	if through.err == nil {
-		// what the store had no use for
+		// what the store had no use for, or didn't get
 		_, through.err = io.Copy(io.Discard, through)
 	}
 	if through.w.err != nil {
@@ -301,9 +314,6 @@ func (l *laying) givenFile(e Entry, size int64, r io.Reader) error {
 	}
 	if err := through.w.finish(); err != nil {
 		return err
-	}
-	if storeErr != nil && !errors.Is(storeErr, ErrFull) {
-		return storeErr
 	}
 	l.end.ServerBytes += e.Size
 	return nil

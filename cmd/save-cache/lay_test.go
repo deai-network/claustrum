@@ -601,15 +601,111 @@ func TestFirstFailureIsTold(t *testing.T) {
 	if code, _, back := layCmd(t, newInput().head(testHead()).list(l.gz()).given(given)); code != exitGivenUp || failedAs(t, back) != "damaged" {
 		t.Error(code, back)
 	}
-	if code, out, back := layCmd(t, newInput().head(testHead()).list(listOf().gz())); code != exitGivenUp || failedAs(t, back) != "io" || isWhole([]byte(out)) {
-		t.Error(code, back)
-	}
 	// also when what went wrong has no code of its own
 	m := newMemStore()
 	m.put("aaaa")
 	useStore(t, badRead{badEnd{m}})
 	if _, _, back := layCmd(t, newInput().head(testHead()).list(l.gz())); strings.Contains(back, "own trouble") {
 		t.Error(back)
+	}
+}
+
+// failing is a store in which one kind of call fails; asked counts the calls of
+// that kind.
+type failing struct {
+	*memStore
+	at    string
+	asked *int
+}
+
+func (s failing) fails(at string) error {
+	if s.at != at {
+		return nil
+	}
+	*s.asked++
+	return gaveUp("io", "the store's own trouble")
+}
+
+func (s failing) Have(sums []Sum) ([]bool, error) {
+	if err := s.fails("have"); err != nil {
+		return nil, err
+	}
+	return s.memStore.Have(sums)
+}
+
+func (s failing) Read(sum Sum, alive func(), w io.Writer) error {
+	if s.at == "read midway" {
+		io.WriteString(w, "a")
+		return s.fails(s.at)
+	}
+	if err := s.fails("read"); err != nil {
+		return err
+	}
+	return s.memStore.Read(sum, alive, w)
+}
+
+func (s failing) Write(sum Sum, size int64, alive func(), r io.Reader) error {
+	if err := s.fails("write"); err != nil {
+		return err
+	}
+	if s.at == "write midway" {
+		io.ReadFull(r, make([]byte, 2))
+		return s.fails(s.at)
+	}
+	return s.memStore.Write(sum, size, alive, r)
+}
+
+func (s failing) Finish(alive func()) (Use, error) {
+	if err := s.fails("finish"); err != nil {
+		return Use{}, err
+	}
+	return s.memStore.Finish(alive)
+}
+
+// When the cache fails after something was asked for, the archive is still
+// right: the engine gives what is missing, and the end says that it isn't kept.
+func TestCacheThatFailsMidwayCostsNoLaying(t *testing.T) {
+	texts := map[Sum]string{}
+	for _, s := range []string{"aaaa", "bbbb", "cccc", "dddd"} {
+		texts[sumOf(s)] = s
+	}
+	l := listOf().file("a", "aaaa").file("b", "bbbb").file("c", "cccc").file("d", "dddd")
+	for at, want := range map[string]struct {
+		wants []string
+		used  int64
+	}{
+		"write": {[]string{"2-3", ""}, 8}, "write midway": {[]string{"2-3", ""}, 8},
+		"finish": {[]string{"2-3", ""}, 0}, "read": {[]string{"2-3", "0-1", ""}, 8},
+	} {
+		m := newMemStore()
+		m.put("aaaa")
+		m.put("bbbb")
+		asked := 0
+		useStore(t, failing{m, at, &asked})
+		in := newInput().head(testHead()).list(l.gz()).given(giveThe(l.list[2:], texts))
+		if at == "read" {
+			in.given(giveThe(l.list[:2], texts))
+		}
+		code, out, back := layCmd(t, in)
+		if code != exitDone || !slices.Equal(wants(t, back), want.wants) || asked != 1 {
+			t.Errorf("%s: %d, %d calls, %s", at, code, asked, back)
+			continue
+		}
+		if end := lastEnd(t, back); end.Kept || end.Why != "failed" || end.Used != want.used && at != "read" || end.Thrown != 0 {
+			t.Errorf("%s: %+v", at, end)
+		}
+		wantArchive(t, at, []byte(out), l.list)
+	}
+	// before anything was asked for, or with half a file written, it is a failure
+	for _, at := range []string{"have", "read midway"} {
+		m := newMemStore()
+		m.put("aaaa")
+		asked := 0
+		useStore(t, failing{m, at, &asked})
+		if code, out, back := layCmd(t, newInput().head(testHead()).list(listOf().file("a", "aaaa").gz())); code != exitGivenUp ||
+			failedAs(t, back) != "io" || isWhole([]byte(out)) {
+			t.Errorf("%s: %d %s", at, code, back)
+		}
 	}
 }
 
