@@ -66,7 +66,7 @@ func openStore(dir string, h Head, alive func()) (Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s, err := d.open(h)
+	s, err := d.open(h, alive)
 	if err != nil {
 		d.close()
 		return nil, err
@@ -83,7 +83,7 @@ type agentStore struct {
 	files agentFiles // of the agent, whose lock is held
 	cache string     // the cache's name
 	room  Use        // what making room said: whether the agent is to be kept
-	use   func() (Use, error)
+	use   func(alive func()) (Use, error)
 	close func()
 }
 
@@ -96,7 +96,7 @@ var storeDisk = func(dir string, h Head, alive func()) (*agentStore, error) {
 	room, err := c.makeRoom(alive)
 	var a *agentDir
 	if err == nil {
-		a, err = c.lockAgent(agentWait)
+		a, err = c.lockAgent(agentWait, alive)
 	}
 	if err != nil {
 		c.close()
@@ -107,14 +107,14 @@ var storeDisk = func(dir string, h Head, alive func()) (*agentStore, error) {
 }
 
 // open makes the store of the head's agent on this disk.
-func (d *agentStore) open(h Head) (*packStore, error) {
+func (d *agentStore) open(h Head, alive func()) (*packStore, error) {
 	// larger than the whole cache: nothing of it stays
 	if d.room.Why == "too-large" {
-		if err := d.files.clear(); err != nil {
+		if err := d.files.clear(alive); err != nil {
 			return nil, err
 		}
 	}
-	s, err := newStore(d.files, d.cache, h.Agent, h.Key, h.Size)
+	s, err := newStore(d.files, d.cache, h.Agent, h.Key, h.Size, alive)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +123,7 @@ func (d *agentStore) open(h Head) (*packStore, error) {
 		s.refuse(d.room.Why)
 	}
 	// also a session that is killed has used the agent
-	if err := d.files.markUsed(); err != nil {
+	if err := d.files.markUsed(alive); err != nil {
 		return nil, err
 	}
 	return s, nil

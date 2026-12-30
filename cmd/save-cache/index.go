@@ -118,7 +118,7 @@ func (s *packStore) load() error {
 		}
 		if err != nil || !s.decodeIndex(plain) {
 			s.forgetAll()
-			if err := s.agent.remove(indexName); err != nil {
+			if err := s.agent.remove(indexName, s.alive); err != nil {
 				return err
 			}
 		}
@@ -133,7 +133,7 @@ func (s *packStore) load() error {
 	for _, name := range names {
 		there[name] = true
 		if !s.packs[name] && name != indexName {
-			if err := s.agent.remove(name); err != nil {
+			if err := s.agent.remove(name, s.alive); err != nil {
 				return err
 			}
 		}

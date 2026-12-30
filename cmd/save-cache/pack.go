@@ -75,8 +75,8 @@ type packStore struct {
 }
 
 // newStore reads the index and removes what it doesn't name.
-func newStore(files agentFiles, cache, agent string, key []byte, size int64) (*packStore, error) {
-	s := &packStore{agent: files, cache: cache, owner: agent, key: key, size: size, alive: nobody}
+func newStore(files agentFiles, cache, agent string, key []byte, size int64, alive func()) (*packStore, error) {
+	s := &packStore{agent: files, cache: cache, owner: agent, key: key, size: size, alive: alive}
 	s.forgetAll()
 	if err := s.load(); err != nil {
 		return nil, err
@@ -326,7 +326,7 @@ func (s *packStore) forget(pack string) {
 
 func (s *packStore) removePack(name string) error {
 	s.forget(name)
-	return s.agent.remove(name)
+	return s.agent.remove(name, s.alive)
 }
 
 // openOne is a pack's contents; fresh: it was opened now, not kept from before.
@@ -458,7 +458,7 @@ func (s *packStore) Drop(keep []Sum, anew bool, alive func()) error {
 		return err
 	}
 	if anew && s.why == "" && taken-deadFloor > s.size && taken-deadFloor-s.size > s.size/4 {
-		if err := s.agent.clear(); err != nil {
+		if err := s.agent.clear(alive); err != nil {
 			return err
 		}
 		s.forgetAll()
@@ -483,12 +483,12 @@ func (s *packStore) Finish(alive func()) (Use, error) {
 			return Use{}, err
 		}
 	}
-	if err := s.agent.markUsed(); err != nil {
+	if err := s.agent.markUsed(alive); err != nil {
 		return Use{}, err
 	}
 	var use Use
 	if s.disk != nil {
-		u, err := s.disk.use()
+		u, err := s.disk.use(alive)
 		if err != nil {
 			return Use{}, err
 		}

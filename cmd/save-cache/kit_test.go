@@ -203,7 +203,7 @@ func (m *memFiles) names() ([]string, error) {
 	return slices.Sorted(maps.Keys(m.files)), nil
 }
 
-func (m *memFiles) remove(name string) error {
+func (m *memFiles) remove(name string, alive func()) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.files, name)
@@ -221,14 +221,14 @@ func (m *memFiles) taken() (int64, error) {
 	return n, nil
 }
 
-func (m *memFiles) markUsed() error {
+func (m *memFiles) markUsed(alive func()) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.marks++
 	return nil
 }
 
-func (m *memFiles) clear() error {
+func (m *memFiles) clear(alive func()) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	clear(m.files)

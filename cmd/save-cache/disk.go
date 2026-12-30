@@ -298,13 +298,13 @@ func paced(alive func()) func() {
 }
 
 // lockAgent makes the folder of the head's agent and takes its lock, waiting
-// no longer than wait: errBusy. Room is made before it, not after: makeRoom
+// no longer than wait: errBusy. alive as in Store. Room is made before it, not after: makeRoom
 // leaves an agent alone whose lock is held, this session's too.
-func (c *cache) lockAgent(wait time.Duration) (*agentDir, error) {
+func (c *cache) lockAgent(wait time.Duration, alive func()) (*agentDir, error) {
 	for end := time.Now().Add(wait); ; time.Sleep(20 * time.Millisecond) {
 		var a *agentDir
 		// with the cache's lock nobody removes the folder between two steps
-		err := c.locked(nobody, func() (err error) {
+		err := c.locked(alive, func() (err error) {
 			a, err = c.tryAgent()
 			return err
 		})
@@ -314,6 +314,7 @@ func (c *cache) lockAgent(wait time.Duration) (*agentDir, error) {
 		if !time.Now().Before(end) {
 			return nil, errBusy
 		}
+		alive()
 	}
 }
 
@@ -732,9 +733,10 @@ func (c *cache) makeRoom(alive func()) (use Use, err error) {
 
 // use counts what the cache takes and how many agents are in it, and removes
 // nothing. Kept and Why are the caller's to fill in.
-func (c *cache) use() (use Use, err error) {
-	err = c.locked(nobody, func() error {
-		now, err := c.count(false, nobody)
+func (c *cache) use(alive func()) (use Use, err error) {
+	alive = paced(alive)
+	err = c.locked(alive, func() error {
+		now, err := c.count(false, alive)
 		use = now.use()
 		return err
 	})
@@ -806,21 +808,21 @@ func (c *cache) deleteFrom(above int) (gone bool, err error) {
 // holds. A name is that of a file in that folder: "index" or "p-<32 hex>".
 type agentFiles interface {
 	// put writes a file in full under another name and renames it, within the
-	// limit: errNoRoom, errDiskFull. alive as in Store.
+	// limit: errNoRoom, errDiskFull. alive as in Store, here and below.
 	put(name string, data []byte, alive func()) error
 	// read gives a file's bytes: fs.ErrNotExist.
 	read(name string) ([]byte, error)
 	// names lists the files, what a killed writer left too, but not "lock" and
 	// "used".
 	names() ([]string, error)
-	remove(name string) error
+	remove(name string, alive func()) error
 	// taken is what this agent's files take on the disk: for each the larger of
 	// its blocks and its size rounded up to 4 KiB.
 	taken() (int64, error)
 	// markUsed sets the time of the last use.
-	markUsed() error
+	markUsed(alive func()) error
 	// clear removes all the agent's contents; the lock stays held.
-	clear() error
+	clear(alive func()) error
 }
 
 // agentDir is the folder of one agent, locked. Its methods may be called from
@@ -1008,14 +1010,14 @@ func (a *agentDir) names() ([]string, error) {
 	return slices.DeleteFunc(names, func(n string) bool { return n == lockName || n == usedName }), nil
 }
 
-func (a *agentDir) remove(name string) error {
-	return a.changing(nobody, func() error { return a.unlink(name) })
+func (a *agentDir) remove(name string, alive func()) error {
+	return a.changing(alive, func() error { return a.unlink(name, alive) })
 }
 
-func (a *agentDir) unlink(name string) error {
+func (a *agentDir) unlink(name string, alive func()) error {
 	took, _, err := takenBy(a.fd, name)
 	if err == nil {
-		err = removeTree(a.fd, name, nobody)
+		err = removeTree(a.fd, name, alive)
 	}
 	if err != nil {
 		return ioFailed("cannot remove a stored file", err)
@@ -1039,8 +1041,8 @@ func (a *agentDir) taken() (sum int64, err error) {
 	return sum, nil
 }
 
-func (a *agentDir) markUsed() error {
-	return a.changing(nobody, func() error {
+func (a *agentDir) markUsed(alive func()) error {
+	return a.changing(alive, func() error {
 		err := makeUsed(a.fd)
 		if err == nil {
 			now := unix.Timespec{Nsec: unix.UTIME_NOW}
@@ -1055,14 +1057,15 @@ func (a *agentDir) markUsed() error {
 
 // clear: the index first, so that a kill in the middle leaves no index that
 // names what is gone.
-func (a *agentDir) clear() error {
-	return a.changing(nobody, func() error {
+func (a *agentDir) clear(alive func()) error {
+	alive = paced(alive)
+	return a.changing(alive, func() error {
 		names, err := a.names()
 		if err != nil {
 			return err
 		}
 		for _, n := range append([]string{"index"}, names...) {
-			if err := a.unlink(n); err != nil {
+			if err := a.unlink(n, alive); err != nil {
 				return err
 			}
 		}

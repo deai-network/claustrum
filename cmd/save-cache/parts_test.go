@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -321,5 +322,81 @@ func TestFillingAnewSparesTheSleepingMember(t *testing.T) {
 				t.Errorf("%s: what it had is gone", what)
 			}
 		}
+	}
+}
+
+// Whoever waits for a lock says that it is alive, whatever it needs the lock
+// for: each lock here is held by another at first.
+func TestEachWaitForALockSaysItIsAlive(t *testing.T) {
+	swap(t, &aliveEvery, 0)
+	smallFloor(t, 0)
+	lives, before := 0, map[uint64]int{} // before: the lives when a lock was refused, by its file
+	alive := func() { lives++ }
+	step, refused := "", 0
+	swap(t, &flock, func(fd, how int) error {
+		var st unix.Stat_t
+		must(t, unix.Fstat(fd, &st))
+		then, waits := before[st.Ino]
+		if !waits {
+			before[st.Ino] = lives
+			refused++
+			return unix.EWOULDBLOCK
+		}
+		if lives == then {
+			t.Errorf("%s: it waits in silence", step)
+		}
+		delete(before, st.Ino)
+		return unix.Flock(fd, how)
+	})
+	dir := testCacheDir(t)
+	a, b := noise(1, packSize), noise(2, packSize)
+	h := diskHead(testAgent)
+	h.Key, h.Size = testKey, 3*packSize
+	session := func(what string, h Head, do func(s Store)) {
+		t.Helper()
+		step = what + ": open"
+		s, err := openStore(dir, h, alive)
+		must(t, err)
+		step = what
+		do(s)
+		step = what + ": finish"
+		_, err = s.Finish(alive)
+		must(t, err)
+	}
+	put := func(s Store, contents []byte) Sum {
+		t.Helper()
+		sum := Sum(sha256.Sum256(contents))
+		must(t, s.Write(sum, int64(len(contents)), alive, bytes.NewReader(contents)))
+		return sum
+	}
+	session("write", h, func(s Store) { put(s, a); put(s, b) })
+	must(t, os.WriteFile(filepath.Join(dir, testAgent, "n-"+testCache), []byte("left"), 0o600))
+	session("a leftover, and drop", h, func(s Store) { must(t, s.Drop([]Sum{sumOf(string(a))}, false, alive)) })
+	session("a file that is wrong", h, func(s Store) {
+		if err := s.Write(sumOf("else"), packSize+1, alive, bytes.NewReader(b)); !errors.Is(err, ErrWrong) {
+			t.Error(err)
+		}
+	})
+	little := h
+	little.Size = 1000
+	session("drop anew", little, func(s Store) { must(t, s.Drop([]Sum{sumOf(string(a))}, true, alive)) })
+	session("write again", h, func(s Store) { put(s, a) })
+	for _, name := range entriesOf(t, filepath.Join(dir, testAgent)) {
+		if strings.HasPrefix(name, "p-") {
+			must(t, os.WriteFile(filepath.Join(dir, testAgent, name), []byte("damaged"), 0o600))
+		}
+	}
+	session("a damaged pack", h, func(s Store) {
+		if err := s.Read(sumOf(string(a)), alive, io.Discard); !errors.Is(err, ErrGone) {
+			t.Error(err)
+		}
+	})
+	must(t, os.WriteFile(filepath.Join(dir, testAgent, indexName), []byte("damaged"), 0o600))
+	session("a damaged index", h, func(s Store) { put(s, b) })
+	large := h
+	large.Limit = 10
+	session("too large", large, func(Store) {})
+	if refused < 30 {
+		t.Error("refused", refused)
 	}
 }
