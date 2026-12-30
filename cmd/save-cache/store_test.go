@@ -57,7 +57,7 @@ func noise(seed uint64, n int) []byte {
 
 func testStore(t *testing.T, files agentFiles, size int64) *packStore {
 	t.Helper()
-	s, err := newStore(files, testCache, testAgent, testKey, size)
+	s, err := newStore(files, testCache, testAgent, testKey, size, nobody)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +473,7 @@ func fakeDisk(t *testing.T, files agentFiles, room Use, err error) (closed *int)
 			return nil, err
 		}
 		return &agentStore{files: files, cache: testCache, room: room,
-			use:   func() (Use, error) { return Use{Used: 7, Agents: 3, Kept: true}, nil },
+			use:   func(func()) (Use, error) { return Use{Used: 7, Agents: 3, Kept: true}, nil },
 			close: func() { *closed++ }}, nil
 	}
 	t.Cleanup(func() { storeDisk = old })

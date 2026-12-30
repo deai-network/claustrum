@@ -40,7 +40,7 @@ func mustOpen(t *testing.T, dir string, h Head) *cache {
 
 func mustLock(t *testing.T, c *cache) *agentDir {
 	t.Helper()
-	a, err := c.lockAgent(0)
+	a, err := c.lockAgent(0, nobody)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestPutReadNamesRemoveClear(t *testing.T) {
 		t.Fatal(names, err)
 	}
 	for range 2 { // what isn't there is removed already
-		if err := a.remove(pack); err != nil {
+		if err := a.remove(pack, nobody); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -203,13 +203,13 @@ func TestPutReadNamesRemoveClear(t *testing.T) {
 		}
 		return st.Blocks
 	})
-	if err := a.clear(); err != nil || looked != 5 {
+	if err := a.clear(nobody); err != nil || looked != 5 {
 		t.Fatal(looked, err)
 	}
 	if names, err := a.names(); err != nil || len(names) != 0 {
 		t.Fatal(names, err)
 	}
-	if other, err := mustOpen(t, dir, diskHead(testAgent)).lockAgent(0); !errors.Is(err, errBusy) {
+	if other, err := mustOpen(t, dir, diskHead(testAgent)).lockAgent(0, nobody); !errors.Is(err, errBusy) {
 		t.Fatal("not held after clear:", other, err)
 	}
 	if err := a.put(pack, nil, nobody); err != nil {
@@ -232,7 +232,7 @@ func TestMarkUsedSetsTheTime(t *testing.T) {
 	used := filepath.Join(dir, testAgent, "used")
 	for _, before := range []func(){func() {}, func() { os.Remove(used) }} {
 		before()
-		if err := a.markUsed(); err != nil {
+		if err := a.markUsed(nobody); err != nil {
 			t.Fatal(err)
 		}
 		if st, err := os.Stat(used); err != nil || time.Since(st.ModTime()) > time.Minute || st.Size() != 0 {
@@ -251,7 +251,7 @@ func TestUseCountsAndRemovesNothing(t *testing.T) {
 	os.WriteFile(filepath.Join(half, packName()), make([]byte, 5000), 0o600)
 	h := diskHead(testAgent)
 	h.Limit, h.Living = 1, []string{}
-	use, err := mustOpen(t, dir, h).use()
+	use, err := mustOpen(t, dir, h).use(nobody)
 	if want := (Use{Used: 3*40960 + 8192, Agents: 2}); err != nil || use != want {
 		t.Fatal(use, err)
 	}
@@ -427,7 +427,7 @@ func TestCacheLeavesTheFolderItsRoom(t *testing.T) {
 	if err := a.put(packName(), make([]byte, 12288), nobody); !errors.Is(err, errDiskFull) {
 		t.Fatal(err)
 	}
-	if err := a.remove(name); err != nil {
+	if err := a.remove(name, nobody); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.put(packName(), make([]byte, 12288), nobody); err != nil {
@@ -546,7 +546,7 @@ func TestFolderThatIsALinkOrNotOursIsRefused(t *testing.T) {
 		real := t.TempDir()
 		os.Symlink(real, filepath.Join(dir, testAgent))
 		var f *failure
-		if _, err := c.lockAgent(0); !errors.As(err, &f) || f.Code != "not-ours" {
+		if _, err := c.lockAgent(0, nobody); !errors.As(err, &f) || f.Code != "not-ours" {
 			t.Fatal(err)
 		}
 		if files, _ := os.ReadDir(real); len(files) != 0 {
@@ -628,10 +628,10 @@ func TestDeletedStaysDeletedWhoeverWorksThere(t *testing.T) {
 	old := func(when string) {
 		t.Helper()
 		for what, err := range map[string]error{
-			"put": a.put("index", nil, nobody), "markUsed": a.markUsed(), "remove": a.remove("index"), "clear": a.clear(),
+			"put": a.put("index", nil, nobody), "markUsed": a.markUsed(nobody), "remove": a.remove("index", nobody), "clear": a.clear(nobody),
 			"makeRoom": func() error { _, err := c.makeRoom(nobody); return err }(),
-			"use":      func() error { _, err := c.use(); return err }(),
-			"lock":     func() error { _, err := c.lockAgent(0); return err }(),
+			"use":      func() error { _, err := c.use(nobody); return err }(),
+			"lock":     func() error { _, err := c.lockAgent(0, nobody); return err }(),
 		} {
 			if !errors.Is(err, errRemoved) {
 				t.Error(when, what, err)
@@ -694,12 +694,12 @@ func TestBusyAgentIsWaitedFor(t *testing.T) {
 	a := mustLock(t, mustOpen(t, dir, diskHead(testAgent)))
 	c := mustOpen(t, dir, diskHead(testAgent))
 	begin := time.Now()
-	if _, err := c.lockAgent(100 * time.Millisecond); !errors.Is(err, errBusy) || time.Since(begin) < 100*time.Millisecond {
+	if _, err := c.lockAgent(100*time.Millisecond, nobody); !errors.Is(err, errBusy) || time.Since(begin) < 100*time.Millisecond {
 		t.Fatal(err, time.Since(begin))
 	}
 	closed := make(chan struct{})
 	go func() { time.Sleep(100 * time.Millisecond); a.close(); close(closed) }()
-	b, err := c.lockAgent(10 * time.Second)
+	b, err := c.lockAgent(10*time.Second, nobody)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -738,7 +738,7 @@ func TestLockOfARemovedAgentIsNotHeld(t *testing.T) {
 			background(&workers, func() {
 				c := mustOpen(t, dir, diskHead(testAgent))
 				for range rounds {
-					a, err := c.lockAgent(30 * time.Second)
+					a, err := c.lockAgent(30*time.Second, nobody)
 					if err != nil {
 						t.Error(err)
 						return
@@ -1079,7 +1079,7 @@ func momentWriter(t *testing.T, dir string) {
 		if _, err := c.makeRoom(nobody); err != nil {
 			t.Fatal(err)
 		}
-		a, err := c.lockAgent(0)
+		a, err := c.lockAgent(0, nobody)
 		if errors.Is(err, errBusy) {
 			c.close()
 			continue
@@ -1089,7 +1089,7 @@ func momentWriter(t *testing.T, dir string) {
 		names, _ := a.names()
 		for _, n := range names {
 			if strings.HasPrefix(n, "n-") || rand.IntN(4) == 0 {
-				a.remove(n)
+				a.remove(n, nobody)
 			}
 		}
 		for range 1 + rand.IntN(20) {
@@ -1109,7 +1109,7 @@ func momentWriter(t *testing.T, dir string) {
 				t.Fatal(err)
 			}
 		}
-		a.markUsed()
+		a.markUsed(nobody)
 		a.close()
 		c.close()
 	}
