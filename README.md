@@ -291,7 +291,14 @@ are then told what the view shows, with or without a budget:
 - `--same PATH` (repeatable): `PATH` is the same folder for both;
 - `--hide PATH` (repeatable): a file or folder of the machine, named as it is
   outside, that the task doesn't see although it lies in one of those. It needs
-  a `--map` or a `--same`.
+  a `--map` or a `--same`. The one exception is the gate's own socket (`D/a/d`,
+  where it listens) and the folder `D/a` that holds only it: they can be mounted
+  into a container although a `--hide` lies above them, since a container gets
+  through them no more than the task has. Nothing else below that `--hide` is
+  opened by it, no other gate's socket or folder among it, and a `--hide` that
+  names `D/a`, the socket or anything in `D/a` still holds. The caller shows the
+  task `D/a` read-only: the task must not be able to put something else in the
+  socket's place.
 
 All of them absolute paths without `.`, `..` or doubled slashes. With either one,
 every folder that is to be mounted (a bind, a mount of type `bind`, the `device`

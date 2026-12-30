@@ -378,9 +378,10 @@ func (g *Gate) device(o object, driverField, optionsField string) error {
 
 // resolve is what Docker gets for a source in a view. Docker's own socket,
 // however the view leads there, is replaced by the gate's, and what holds it is
-// refused as a hidden path is.
+// refused as a hidden path is. The gate's own socket and its folder can be
+// mounted although they are hidden.
 func (g *Gate) resolve(source string) (string, error) {
-	outside, err := g.View.Resolve(source)
+	outside, err := g.View.resolveFor(source, g.Own)
 	if err != nil {
 		return "", err
 	}

@@ -85,7 +85,12 @@ func (v View) refusal(p string) error {
 // Resolve gives the path outside of what the agent sees at p, or a *Refusal.
 // p is cleaned as Docker cleans it and then walked part by part; a link is
 // followed as the agent sees it. What isn't there yet stays as it is.
-func (v View) Resolve(p string) (string, error) {
+func (v View) Resolve(p string) (string, error) { return v.resolveFor(p, "") }
+
+// resolveFor is Resolve for a gate that listens at own, where that is not "".
+// Its socket and the folder that holds only that are opened although a hidden
+// folder lies above them.
+func (v View) resolveFor(p, own string) (string, error) {
 	if !filepath.IsAbs(p) {
 		return "", v.refusal(p)
 	}
@@ -138,10 +143,42 @@ func (v View) Resolve(p string) (string, error) {
 		return "", refusePath(p, " can't be mounted as a whole: in it "+inner+
 			" is another folder for you than for Docker. Mount the folders in it one by one.")
 	}
-	if err := refuseHidden(p, followed(outside), v.Hide); err != nil {
+	real, hidden := followed(outside), v.Hide
+	if mine, folder := ownPlace(own, real); mine != "" {
+		outside = mine
+		// what lies above the folder does not count for it; the rest does
+		hidden = slices.DeleteFunc(slices.Clone(hidden), func(h string) bool {
+			h = followed(h)
+			return h != folder && below(folder, h)
+		})
+	}
+	if err := refuseHidden(p, real, hidden); err != nil {
 		return "", err
 	}
 	return outside, nil
+}
+
+// ownPlace says whether real is the socket at own or the folder that holds it,
+// and then gives the gate's own name for it, which is what Docker is to get,
+// and where that folder lies. Links are followed only to above the folder: what
+// stands at the folder's or the socket's name later leads nowhere else.
+//
+// The folder holds the socket alone: the gate puts nothing else into D/a. That
+// the task can't replace the socket after this look rests on D/a being shown to
+// it read-only.
+func ownPlace(own, real string) (mine, folder string) {
+	if own == "" {
+		return "", ""
+	}
+	dir := filepath.Dir(own)
+	folder = filepath.Join(followed(filepath.Dir(dir)), filepath.Base(dir))
+	switch real {
+	case folder:
+		return dir, folder
+	case filepath.Join(folder, filepath.Base(own)):
+		return own, folder
+	}
+	return "", ""
 }
 
 // otherInside names a folder of the view below at, the agent's path of a source
