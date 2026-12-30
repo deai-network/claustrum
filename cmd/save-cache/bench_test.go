@@ -107,6 +107,7 @@ func BenchmarkSmallFiles(b *testing.B) {
 		}
 	}
 	read := func(b *testing.B, s Store) {
+		willRead(s, sums, size)
 		for _, sum := range sums {
 			if err := s.Read(sum, nobody, io.Discard); err != nil {
 				b.Fatal(err)

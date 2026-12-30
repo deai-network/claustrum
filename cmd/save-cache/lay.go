@@ -153,6 +153,7 @@ func (l *laying) members() error {
 		}
 	}
 	var damaged []int
+	foretell(l.store, l.list, kept)
 	for _, i := range kept {
 		there, err := l.kept(i)
 		if err != nil {

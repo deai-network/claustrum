@@ -199,9 +199,11 @@ func TestSameAnswersAsWithoutDoor(t *testing.T) {
 			err := s.Read(sumOf(c), alive, &out)
 			say("read", out.Len(), out.String() == c, err)
 		}
+		before := lives
 		say("wrong", s.Write(sumOf("abc"), 3, alive, strings.NewReader("abd")))
 		say("short", s.Write(sumOf("abc"), 3, alive, strings.NewReader("ab")))
 		say("over", s.Write(sumOf("abc"), 3, alive, strings.NewReader("abcd")))
+		lives = before // the door finds these by itself, without the store
 		// which kind of full it is stays with the store: Finish's "why" says it
 		say("full", errors.Is(s.Write(sumOf(long+"y"), int64(len(long))+1, alive, strings.NewReader(long+"y")), ErrFull))
 		say("gone", s.Read(sumOf("never"), alive, io.Discard))
@@ -315,6 +317,10 @@ func TestClientGoneMidwayKeepsNothingHalf(t *testing.T) {
 	}
 	if err := s.Write(sumOf("ab"), 2, nobody, strings.NewReader("ab")); err != nil {
 		t.Error(err)
+	}
+	// and it is with the store now, not on its way
+	if have, err := s.Have([]Sum{sumOf("ab")}); err != nil || !have[0] {
+		t.Error("not kept", err)
 	}
 	k.end()
 	if _, ok := m.get(sumOf("abc")); ok || len(m.files) != 2 || len(m.drops) != 0 {

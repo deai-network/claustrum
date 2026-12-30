@@ -140,8 +140,14 @@ with the token is served at a time.
 | `N`: up to 8,192 checksums to keep, repeated, at most 2,000,000 in all; then `D`: what wasn't named goes. `D` is empty, or has one byte 1: what stays can't all be read again, so it is begun anew later (see "The limit") | `d` |
 | `F`: the end | `e`: `used`, `agents`, `kept`, `why` as JSON |
 
-Frames that belong together, a small file's `W`, `C` and `c` or its `C` and `c`, go out in one
-piece; how the bytes are cut on the way has no meaning.
+Requests are served and answered one after the other, in their order, so a client may send
+further ones before it has taken an answer. It does so for small files, since a round trip for
+each costs more than the rest of the work: up to 64 files to keep, 64 KiB in all, and up to 16
+to read, 48 KiB in all. That is so little that all their answers have their room in the socket,
+as they must: see below for a client that doesn't take them. `lay` and `fill` compare a small
+file with its checksum before they send it. When there is no room for one of a group, `fill`
+learns it at the first file after that group. `keep` holds the end of an answer back while the
+next request has already begun to come. How the bytes are cut on the way has no meaning.
 
 Before any answer `s`, empty, may come any number of times: still at work. After a
 failure, and at a frame, a length or a byte that isn't in the table, `keep` hangs up. A client that is silent after its token isn't hung up on; its

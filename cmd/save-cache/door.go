@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/binary"
 	"encoding/json"
@@ -26,9 +27,12 @@ import (
 // token "keep" never hangs up on a client for silence alone: "lay" is rightly
 // silent towards the door while tar or the engine is slow.
 //
-// Most files are small. So each half gathers what belongs together, a file's
-// contents and the frames around them, and sends it at once, and takes in at
-// once what has come: the frames are the same, the calls to the system fewer.
+// Most files are small, and a round trip for each would cost more than the rest
+// of the work. So the folder's half sends small requests in groups and then takes
+// their answers. The keeping half needs to know nothing of it: it serves one
+// frame after the other, and answers in that order. A group is so small that all
+// its answers have their room in the socket. So none waits for the folder's half,
+// however slow "tar" is (see doorTaken).
 //
 // Neither half trusts the other: every length and count has its bound, and so
 // has every wait but the keeping half's for a client that has shown the token,
@@ -56,9 +60,15 @@ const (
 
 	// doorBuffer is what each half gathers before it sends, and takes in at once.
 	doorBuffer = 64 << 10
-	// sentWhole is the longest file that the folder's half has in its buffer
-	// before any of it is sent: the frames around it have their room too.
-	sentWhole = doorBuffer - 1<<10
+	// sentWhole is the longest file that goes out in a group: the frames around it
+	// have their room in the buffer too.
+	sentWhole  = doorBuffer - framesRoom
+	framesRoom = 1 << 10
+	// groupMost is the files in a group that is written; one that is read has at
+	// most readMost, with readBytes of contents.
+	groupMost = 64
+	readMost  = 16
+	readBytes = 48 << 10
 )
 
 // keepStore is the store that "keep" serves; tests put a memStore here.
@@ -221,7 +231,8 @@ type peer struct {
 	c     net.Conn
 	in    *bufio.Reader
 	mu    sync.Mutex    // one frame at a time
-	out   *bufio.Writer // of contents the last part waits here for the next frame
+	out   *bufio.Writer // the last part of contents waits here, and what answer leaves
+	part  bool          // contents wait there
 	still time.Time     // of the last sign of life of this request
 	gone  bool          // it was hung up on: nothing more is sent
 }
@@ -241,28 +252,42 @@ func (p *peer) next() (byte, []byte, error) {
 func (p *peer) send(typ byte, payload []byte) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.write(typ, payload)
+	return p.write(typ, payload, true)
+}
+
+// answer is send for the end of an answer. When the client has already sent more,
+// it goes out with the next one: who has begun a request sends it whole before it
+// waits for anything.
+func (p *peer) answer(typ byte, payload []byte) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.write(typ, payload, p.in.Buffered() == 0)
 }
 
 // write sends a frame; p.mu is held. Contents may wait for as long as the client
 // likes: "lay" takes none while tar is slow. Anything else it takes at once, or
 // it is hung up on for good, since half of the frame may have gone out.
-func (p *peer) write(typ byte, payload []byte) error {
+func (p *peer) write(typ byte, payload []byte, now bool) error {
 	if p.gone {
 		return errHangUp
 	}
 	p.c.SetWriteDeadline(time.Time{})
 	var err error
-	if typ != doorContent && typ != doorContentEnd {
-		err = p.out.Flush() // contents that still wait here, as patient as they are
+	if typ == doorContent || typ == doorContentEnd {
+		p.part = true
+	} else {
+		if p.part {
+			err = p.out.Flush() // as patient as contents are
+		}
 		p.c.SetWriteDeadline(time.Now().Add(doorTaken))
 	}
 	if err == nil {
 		err = putFrame(p.out, typ, payload)
 	}
-	if err == nil && typ != doorContent {
+	if err == nil && now && typ != doorContent {
 		err = p.out.Flush()
 	}
+	p.part = p.part && p.out.Buffered() > 0
 	if err != nil {
 		p.gone = true
 		p.c.Close()
@@ -276,7 +301,7 @@ func (p *peer) alive() {
 	defer p.mu.Unlock()
 	if time.Since(p.still) >= doorEvery {
 		p.still = time.Now()
-		p.write(doorStill, nil)
+		p.write(doorStill, nil, true)
 	}
 }
 
@@ -372,9 +397,9 @@ func (d *door) read(p *peer, sum Sum) error {
 	err := d.store.Read(sum, p.alive, w)
 	switch {
 	case err == nil:
-		return p.send(doorContentEnd, nil)
+		return p.answer(doorContentEnd, nil)
 	case errors.Is(err, ErrGone) && !w.sent:
-		return p.send(doorGone, nil)
+		return p.answer(doorGone, nil)
 	}
 	return err
 }
@@ -398,6 +423,9 @@ func (d *door) write(p *peer, sum Sum, size uint64) error {
 		answer = doorWrong
 	default:
 		return err
+	}
+	if r.done {
+		return p.answer(answer, nil)
 	}
 	// the answer first: "no room" is told while the client still sends
 	if err := p.send(answer, nil); err != nil {
@@ -462,10 +490,18 @@ func (r *contentReader) Read(b []byte) (int, error) {
 type doorStore struct {
 	c     net.Conn
 	in    *bufio.Reader
-	out   *bufio.Writer // empty between two requests
-	piece []byte        // for contents on their way, made once
-	mu    sync.Mutex    // err, sentAt and the read deadline, while Write sends
-	err   error
+	out   *bufio.Writer
+	piece []byte // for contents on their way, made once
+
+	// At most one of these two is not empty: the small files of the group, some
+	// still in out, whose answers weren't taken; and what was asked for ahead.
+	written int
+	asked   []Sum
+	list    List // of foretell, with next: what isn't asked for yet
+	next    []int
+
+	mu  sync.Mutex // err, sentAt and the read deadline, while Write sends
+	err error
 	// sentAt is when the request under way was sent whole; zero while the
 	// contents of a "W" still go out.
 	sentAt time.Time
@@ -513,7 +549,16 @@ func (s *doorStore) send(typ byte, payload []byte) error {
 		return err
 	}
 	s.c.SetWriteDeadline(time.Now().Add(silence))
-	if putFrame(s.out, typ, payload) != nil || s.out.Flush() != nil {
+	if putFrame(s.out, typ, payload) != nil {
+		return s.fail("the keeping half takes nothing")
+	}
+	return s.flush()
+}
+
+// flush sends what was gathered; from now its answers are waited for.
+func (s *doorStore) flush() error {
+	s.c.SetWriteDeadline(time.Now().Add(silence))
+	if s.out.Flush() != nil {
 		return s.fail("the keeping half takes nothing")
 	}
 	s.mu.Lock()
@@ -583,7 +628,50 @@ func (s *doorStore) sendSums(typ byte, sums []Sum) error {
 	return s.failed()
 }
 
+// settle takes all answers that are still to come: ErrFull when there was no room
+// for one of the files.
+func (s *doorStore) settle(alive func()) error {
+	if err := s.failed(); err != nil {
+		return err
+	}
+	var told error
+	if s.written > 0 {
+		if err := s.flush(); err != nil {
+			return err
+		}
+	}
+	for ; s.written > 0; s.written-- {
+		typ, p, err := s.answer(alive)
+		switch {
+		case err != nil:
+			return err
+		case typ == doorFull && len(p) == 0:
+			told = ErrFull
+		case typ != doorKept || len(p) != 0: // also doorWrong: they were compared here
+			return s.wrong()
+		}
+	}
+	for len(s.asked) > 0 {
+		if err := s.take(alive, io.Discard); err != nil && err != ErrGone {
+			return err
+		}
+	}
+	return told
+}
+
+// settled is settle before what isn't a "W": that there was no room is told at
+// the end, by Finish.
+func (s *doorStore) settled(alive func()) error {
+	if err := s.settle(alive); err != ErrFull {
+		return err
+	}
+	return nil
+}
+
 func (s *doorStore) Have(sums []Sum) ([]bool, error) {
+	if err := s.settled(nobody); err != nil {
+		return nil, err
+	}
 	have := make([]bool, 0, len(sums))
 	for asked := range slices.Chunk(sums, maxSums) {
 		if err := s.sendSums(doorHave, asked); err != nil {
@@ -606,10 +694,58 @@ func (s *doorStore) Have(sums []Sum) ([]bool, error) {
 	return have, s.failed()
 }
 
+// foretell tells a store what is read next: the files at these positions of the
+// list, in this order. Only the door has a use for it. What is read then may
+// still be something else.
+func foretell(s Store, l List, at []int) {
+	if d, ok := s.(*doorStore); ok {
+		d.list, d.next = l, at
+	}
+}
+
 func (s *doorStore) Read(sum Sum, alive func(), w io.Writer) error {
-	if err := s.send(doorRead, sum[:]); err != nil {
+	if s.written > 0 {
+		if err := s.settled(alive); err != nil {
+			return err
+		}
+	}
+	for len(s.asked) > 0 && s.asked[0] != sum { // foretold, but not wanted
+		if err := s.take(alive, io.Discard); err != nil && err != ErrGone {
+			return err
+		}
+	}
+	if len(s.asked) == 0 {
+		if err := s.ask(sum); err != nil {
+			return err
+		}
+	}
+	return s.take(alive, w)
+}
+
+// ask asks for these contents, and for those that come next when all are small.
+func (s *doorStore) ask(sum Sum) error {
+	if err := s.failed(); err != nil {
 		return err
 	}
+	s.asked = append(s.asked[:0], sum)
+	putFrame(s.out, doorRead, sum[:]) // an error stays in out
+	at := slices.IndexFunc(s.next, func(i int) bool { return s.list[i].Sum == sum })
+	if at >= 0 {
+		size := s.list[s.next[at]].Size
+		for s.next = s.next[at+1:]; len(s.next) > 0 && len(s.asked) < readMost; s.next = s.next[1:] {
+			e := &s.list[s.next[0]]
+			if size += e.Size; size > readBytes {
+				break
+			}
+			s.asked = append(s.asked, e.Sum)
+			putFrame(s.out, doorRead, e.Sum[:])
+		}
+	}
+	return s.flush()
+}
+
+// take is the answer to the first of asked.
+func (s *doorStore) take(alive func(), w io.Writer) error {
 	var failed error // of w: the rest is read all the same
 	for first := true; ; first = false {
 		typ, p, err := s.answer(alive)
@@ -621,8 +757,10 @@ func (s *doorStore) Read(sum Sum, alive func(), w io.Writer) error {
 				_, failed = w.Write(p)
 			}
 		case typ == doorContentEnd && len(p) == 0:
+			s.asked = s.asked[1:]
 			return failed
 		case typ == doorGone && len(p) == 0 && first:
+			s.asked = s.asked[1:]
 			return ErrGone
 		default:
 			return s.wrong()
@@ -633,28 +771,27 @@ func (s *doorStore) Read(sum Sum, alive func(), w io.Writer) error {
 // Write sends all of r while it reads what comes back: signs of life come
 // while room is made, and then the keeping half takes nothing for a while. When
 // r fails, the keeping half gets too little and keeps nothing, and the door
-// stays usable. A small file is sent whole before anything is read: the keeping
-// half has nothing to say before it has a request, and takes it.
+// stays usable. A small file goes out with others: that there was no room for one
+// of them is told at the first file after the group, or by Finish.
 func (s *doorStore) Write(sum Sum, size int64, alive func(), r io.Reader) error {
-	head := binary.BigEndian.AppendUint64(slices.Clone(sum[:]), uint64(size))
-	if err := s.failed(); err != nil {
+	if size <= sentWhole {
+		return s.writeSmall(sum, size, alive, r)
+	}
+	if err := s.settle(alive); err != nil {
 		return err
 	}
+	head := binary.BigEndian.AppendUint64(slices.Clone(sum[:]), uint64(size))
 	s.mu.Lock()
 	s.sentAt = time.Time{}
 	s.mu.Unlock()
 	s.c.SetWriteDeadline(time.Time{})
 	putFrame(s.out, doorWrite, head) // it goes out with the contents
 	sent := make(chan error, 1)
-	if size <= sentWhole {
-		sent <- s.sendContents(size, r)
-	} else {
-		go func() {
-			err := s.sendContents(size, r)
-			s.expectBy() // a read under way waits for the answer from now
-			sent <- err
-		}()
-	}
+	go func() {
+		err := s.sendContents(size, r)
+		s.expectBy() // a read under way waits for the answer from now
+		sent <- err
+	}()
 	typ, p, err := s.answer(alive)
 	var told error
 	if err == nil {
@@ -679,27 +816,59 @@ func (s *doorStore) Write(sum Sum, size int64, alive func(), r io.Reader) error 
 	return told
 }
 
+// writeSmall compares the file with its checksum before any of it is sent, so
+// that only ErrFull can be told later.
+func (s *doorStore) writeSmall(sum Sum, size int64, alive func(), r io.Reader) error {
+	if err := s.failed(); err != nil {
+		return err
+	}
+	b, err := s.fill(io.LimitReader(r, size+1))
+	switch {
+	case err != io.EOF && err != nil:
+		return err
+	case int64(len(b)) != size || sha256.Sum256(b) != sum:
+		return ErrWrong
+	}
+	if len(s.asked) > 0 || s.written == groupMost || s.out.Available() < len(b)+framesRoom {
+		if err := s.settle(alive); err != nil {
+			return err
+		}
+	}
+	// it has its room in out, so nothing goes out here
+	putFrame(s.out, doorWrite, binary.BigEndian.AppendUint64(slices.Clone(sum[:]), uint64(size)))
+	if size > 0 {
+		putFrame(s.out, doorContent, b)
+	}
+	putFrame(s.out, doorContentEnd, nil)
+	s.written++
+	return nil
+}
+
+// fill reads r into piece until that is full or r is at its end or fails.
+func (s *doorStore) fill(r io.Reader) (b []byte, err error) {
+	if s.piece == nil {
+		s.piece = make([]byte, 256<<10)
+	}
+	n := 0
+	for n < len(s.piece) && err == nil {
+		var more int
+		more, err = r.Read(s.piece[n:])
+		n += more
+	}
+	return s.piece[:n], err
+}
+
 // sendContents sends r as the contents of a "W". Its error is r's; one of the
 // door stays in s.
 func (s *doorStore) sendContents(size int64, r io.Reader) error {
 	// one byte more than size tells the store that there is too much
 	r = io.LimitReader(r, size+1)
-	if s.piece == nil {
-		s.piece = make([]byte, 256<<10)
-	}
 	var failed error
 	for failed == nil {
-		// in full, however little r gives at a time: a small file is one frame,
-		// which has its room in the buffer
-		n, err := 0, error(nil)
-		for n < len(s.piece) && err == nil {
-			var more int
-			more, err = r.Read(s.piece[n:])
-			n += more
-		}
-		if n > 0 {
+		b, err := s.fill(r)
+		if len(b) > 0 {
 			// no deadline: the reading side bounds the wait, and closes
-			if s.failed() != nil || putFrame(s.out, doorContent, s.piece[:n]) != nil {
+			if s.failed() != nil || putFrame(s.out, doorContent, b) != nil {
 				s.fail("the keeping half takes nothing")
 				return nil
 			}
@@ -721,6 +890,9 @@ func (s *doorStore) sendContents(size int64, r io.Reader) error {
 }
 
 func (s *doorStore) Drop(keep []Sum, anew bool, alive func()) error {
+	if err := s.settled(alive); err != nil {
+		return err
+	}
 	if err := s.sendSums(doorName, keep); err != nil {
 		return err
 	}
@@ -735,6 +907,9 @@ func (s *doorStore) Drop(keep []Sum, anew bool, alive func()) error {
 }
 
 func (s *doorStore) Finish(alive func()) (Use, error) {
+	if err := s.settled(alive); err != nil {
+		return Use{}, err
+	}
 	if err := s.send(doorFinish, nil); err != nil {
 		return Use{}, err
 	}
