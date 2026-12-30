@@ -122,7 +122,9 @@ with the token is served at a time.
 
 Before any answer `s`, empty, may come any number of times: still at work. After a
 failure `keep` hangs up. A client that is silent after its token isn't hung up on; its
-place ends with `keep`. The socket isn't put in place of anything that is there.
+place ends with `keep`. But it has to take what it is told: a sign of life or an answer
+that it doesn't take within a second ends the connection for good, since the cache's lock
+may be held at that moment. Contents wait for as long as it likes. The socket isn't put in place of anything that is there.
 
 ## On the disk
 

@@ -739,3 +739,79 @@ func TestDoorTakesAsManyNamesAsAListHas(t *testing.T) {
 		t.Fatal(maxNamed, "names,", maxEntries, "entries")
 	}
 }
+
+// A client that takes nothing of what it is told is hung up on, and for good:
+// no frame follows one that may have gone out by half.
+func TestClientThatTakesNoAnswersIsHungUpOn(t *testing.T) {
+	set(t, &doorEvery, 0)
+	set(t, &doorTaken, 100*time.Millisecond)
+	for name, say := range map[string]func(p *peer) error{
+		"signs of life": func(p *peer) error {
+			for range 100 {
+				p.alive()
+			}
+			return p.send(doorKept, nil)
+		},
+		"answers": func(p *peer) error { return p.send(doorHaveAnswer, make([]byte, 5000)) },
+	} {
+		l, err := net.Listen("unix", filepath.Join(shortDir(t), "d"))
+		must(t, err)
+		client, err := net.Dial("unix", l.Addr().String())
+		must(t, err)
+		c, err := l.Accept()
+		must(t, err)
+		l.Close()
+		t.Cleanup(func() { client.Close(); c.Close() })
+		p := &peer{c: c}
+		failed := make(chan error, 1)
+		go func() {
+			var err error
+			for err == nil {
+				err = say(p)
+			}
+			failed <- err
+		}()
+		select {
+		case <-failed:
+		case <-time.After(3 * time.Second):
+			t.Errorf("%s: not hung up on", name)
+			continue
+		}
+		if p.send(doorKept, nil) == nil {
+			t.Errorf("%s: a frame after the one that wasn't taken", name)
+		}
+		// whole frames, at most the last one is cut, and then the end
+		client.SetReadDeadline(time.Now().Add(5 * time.Second))
+		for err = nil; err == nil; {
+			_, _, err = readFrame(client)
+		}
+		if codeOf(err) != "bad-input" && err != io.EOF {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// Contents may wait: "lay" takes none while tar is slow.
+func TestSlowReaderOfContentsIsNotHungUpOn(t *testing.T) {
+	set(t, &doorTaken, 50*time.Millisecond)
+	m := newMemStore()
+	long := strings.Repeat("x", 3*maxFrame)
+	sum := m.put(long)
+	c := startKeep(t, m).raw(testToken)
+	send(c, doorRead, sum[:])
+	time.Sleep(300 * time.Millisecond)
+	n := 0
+	for {
+		typ, p, err := answerFrame(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if typ == doorContentEnd {
+			break
+		}
+		n += len(p)
+	}
+	if n != len(long) {
+		t.Fatal(n)
+	}
+}
