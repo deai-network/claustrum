@@ -764,7 +764,7 @@ func TestClientThatTakesNoAnswersIsHungUpOn(t *testing.T) {
 		must(t, err)
 		l.Close()
 		t.Cleanup(func() { client.Close(); c.Close() })
-		p := &peer{c: c}
+		p := newPeer(c)
 		failed := make(chan error, 1)
 		go func() {
 			var err error

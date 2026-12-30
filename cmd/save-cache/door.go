@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/subtle"
 	"encoding/binary"
@@ -25,6 +26,10 @@ import (
 // token "keep" never hangs up on a client for silence alone: "lay" is rightly
 // silent towards the door while tar or the engine is slow.
 //
+// Most files are small. So each half gathers what belongs together, a file's
+// contents and the frames around them, and sends it at once, and takes in at
+// once what has come: the frames are the same, the calls to the system fewer.
+//
 // Neither half trusts the other: every length and count has its bound, and so
 // has every wait but the keeping half's for a client that has shown the token,
 // which ends with "keep" itself.
@@ -48,6 +53,12 @@ var (
 const (
 	maxSums     = 8192 // checksums in one frame
 	maxUnproven = 16   // clients that have not yet shown the token
+
+	// doorBuffer is what each half gathers before it sends, and takes in at once.
+	doorBuffer = 64 << 10
+	// sentWhole is the longest file that the folder's half has in its buffer
+	// before any of it is sent: the frames around it have their room too.
+	sentWhole = doorBuffer - 1<<10
 )
 
 // keepStore is the store that "keep" serves; tests put a memStore here.
@@ -187,7 +198,7 @@ func (d *door) client(c net.Conn) {
 		return
 	}
 	defer func() { <-d.place }()
-	d.serve(&peer{c: c})
+	d.serve(newPeer(c))
 }
 
 // proven takes c out of those that wait to show the token; d.mu is held.
@@ -208,13 +219,19 @@ func (d *door) hasToken(c net.Conn) bool {
 // peer is the client that has the place.
 type peer struct {
 	c     net.Conn
-	mu    sync.Mutex // one frame at a time
-	still time.Time  // of the last sign of life of this request
-	gone  bool       // it was hung up on: nothing more is sent
+	in    *bufio.Reader
+	mu    sync.Mutex    // one frame at a time
+	out   *bufio.Writer // of contents the last part waits here for the next frame
+	still time.Time     // of the last sign of life of this request
+	gone  bool          // it was hung up on: nothing more is sent
+}
+
+func newPeer(c net.Conn) *peer {
+	return &peer{c: c, in: bufio.NewReaderSize(c, doorBuffer), out: bufio.NewWriterSize(c, doorBuffer)}
 }
 
 func (p *peer) next() (byte, []byte, error) {
-	typ, b, err := readFrame(p.c)
+	typ, b, err := readFrame(p.in)
 	p.mu.Lock()
 	p.still = time.Time{}
 	p.mu.Unlock()
@@ -234,12 +251,18 @@ func (p *peer) write(typ byte, payload []byte) error {
 	if p.gone {
 		return errHangUp
 	}
-	var until time.Time
+	p.c.SetWriteDeadline(time.Time{})
+	var err error
 	if typ != doorContent && typ != doorContentEnd {
-		until = time.Now().Add(doorTaken)
+		err = p.out.Flush() // contents that still wait here, as patient as they are
+		p.c.SetWriteDeadline(time.Now().Add(doorTaken))
 	}
-	p.c.SetWriteDeadline(until)
-	err := writeFrame(p.c, typ, payload)
+	if err == nil {
+		err = putFrame(p.out, typ, payload)
+	}
+	if err == nil && typ != doorContent {
+		err = p.out.Flush()
+	}
 	if err != nil {
 		p.gone = true
 		p.c.Close()
@@ -361,7 +384,7 @@ func (d *door) write(p *peer, sum Sum, size uint64) error {
 		return errHangUp
 	}
 	// one byte more than said is let through: the store sees that it is too much
-	r := &contentReader{next: func() (byte, []byte, error) { return readFrame(p.c) }, left: int64(size) + 1}
+	r := &contentReader{next: func() (byte, []byte, error) { return readFrame(p.in) }, left: int64(size) + 1}
 	err := d.store.Write(sum, int64(size), p.alive, r)
 	var answer byte
 	switch {
@@ -437,9 +460,12 @@ func (r *contentReader) Read(b []byte) (int, error) {
 
 // doorStore is the folder's half. After the first failure it stays failed.
 type doorStore struct {
-	c   net.Conn
-	mu  sync.Mutex // err, sentAt and the read deadline, while Write sends
-	err error
+	c     net.Conn
+	in    *bufio.Reader
+	out   *bufio.Writer // empty between two requests
+	piece []byte        // for contents on their way, made once
+	mu    sync.Mutex    // err, sentAt and the read deadline, while Write sends
+	err   error
 	// sentAt is when the request under way was sent whole; zero while the
 	// contents of a "W" still go out.
 	sentAt time.Time
@@ -452,7 +478,12 @@ func dialDoor(socket, token string) (Store, error) {
 	if err != nil {
 		return nil, ioFailed("cannot reach the keeping half", err)
 	}
-	s := &doorStore{c: c}
+	return newDoorStore(c, token)
+}
+
+// newDoorStore is the store behind the door that c leads to.
+func newDoorStore(c net.Conn, token string) (Store, error) {
+	s := &doorStore{c: c, in: bufio.NewReaderSize(c, doorBuffer), out: bufio.NewWriterSize(c, doorBuffer)}
 	if err := s.send(doorToken, []byte(token)); err != nil {
 		c.Close()
 		return nil, err
@@ -482,7 +513,7 @@ func (s *doorStore) send(typ byte, payload []byte) error {
 		return err
 	}
 	s.c.SetWriteDeadline(time.Now().Add(silence))
-	if writeFrame(s.c, typ, payload) != nil {
+	if putFrame(s.out, typ, payload) != nil || s.out.Flush() != nil {
 		return s.fail("the keeping half takes nothing")
 	}
 	s.mu.Lock()
@@ -514,7 +545,7 @@ func (s *doorStore) answer(alive func()) (byte, []byte, error) {
 	}
 	for {
 		s.expectBy()
-		typ, p, err := readFrame(s.c)
+		typ, p, err := readFrame(s.in)
 		switch {
 		case err != nil:
 			return 0, nil, s.fail("no answer from the keeping half")
@@ -602,22 +633,28 @@ func (s *doorStore) Read(sum Sum, alive func(), w io.Writer) error {
 // Write sends all of r while it reads what comes back: signs of life come
 // while room is made, and then the keeping half takes nothing for a while. When
 // r fails, the keeping half gets too little and keeps nothing, and the door
-// stays usable.
+// stays usable. A small file is sent whole before anything is read: the keeping
+// half has nothing to say before it has a request, and takes it.
 func (s *doorStore) Write(sum Sum, size int64, alive func(), r io.Reader) error {
 	head := binary.BigEndian.AppendUint64(slices.Clone(sum[:]), uint64(size))
-	if err := s.send(doorWrite, head); err != nil {
+	if err := s.failed(); err != nil {
 		return err
 	}
 	s.mu.Lock()
 	s.sentAt = time.Time{}
 	s.mu.Unlock()
 	s.c.SetWriteDeadline(time.Time{})
+	putFrame(s.out, doorWrite, head) // it goes out with the contents
 	sent := make(chan error, 1)
-	go func() {
-		err := s.sendContents(size, r)
-		s.expectBy() // a read under way waits for the answer from now
-		sent <- err
-	}()
+	if size <= sentWhole {
+		sent <- s.sendContents(size, r)
+	} else {
+		go func() {
+			err := s.sendContents(size, r)
+			s.expectBy() // a read under way waits for the answer from now
+			sent <- err
+		}()
+	}
 	typ, p, err := s.answer(alive)
 	var told error
 	if err == nil {
@@ -647,13 +684,22 @@ func (s *doorStore) Write(sum Sum, size int64, alive func(), r io.Reader) error 
 func (s *doorStore) sendContents(size int64, r io.Reader) error {
 	// one byte more than size tells the store that there is too much
 	r = io.LimitReader(r, size+1)
-	piece := make([]byte, 256<<10)
+	if s.piece == nil {
+		s.piece = make([]byte, 256<<10)
+	}
 	var failed error
 	for failed == nil {
-		n, err := r.Read(piece)
+		// in full, however little r gives at a time: a small file is one frame,
+		// which has its room in the buffer
+		n, err := 0, error(nil)
+		for n < len(s.piece) && err == nil {
+			var more int
+			more, err = r.Read(s.piece[n:])
+			n += more
+		}
 		if n > 0 {
 			// no deadline: the reading side bounds the wait, and closes
-			if s.failed() != nil || writeFrame(s.c, doorContent, piece[:n]) != nil {
+			if s.failed() != nil || putFrame(s.out, doorContent, s.piece[:n]) != nil {
 				s.fail("the keeping half takes nothing")
 				return nil
 			}
@@ -662,7 +708,7 @@ func (s *doorStore) sendContents(size int64, r io.Reader) error {
 		failed = err
 	}
 	s.c.SetWriteDeadline(time.Now().Add(silence))
-	if writeFrame(s.c, doorContentEnd, nil) != nil {
+	if putFrame(s.out, doorContentEnd, nil) != nil || s.out.Flush() != nil {
 		s.fail("the keeping half takes nothing")
 	}
 	s.mu.Lock()

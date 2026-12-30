@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -104,6 +105,18 @@ func writeFrame(w io.Writer, typ byte, payload []byte) error {
 	b := append(make([]byte, 0, 5+len(payload)), typ)
 	b = binary.BigEndian.AppendUint32(b, uint32(len(payload)))
 	_, err := w.Write(append(b, payload...))
+	return err
+}
+
+// putFrame puts one frame into out; it goes on its way when out is full or
+// flushed.
+func putFrame(out *bufio.Writer, typ byte, payload []byte) error {
+	if len(payload) > maxFrame {
+		return errors.New("a frame is too long")
+	}
+	head := binary.BigEndian.AppendUint32(append(make([]byte, 0, 5), typ), uint32(len(payload)))
+	out.Write(head) // its error stays in out
+	_, err := out.Write(payload)
 	return err
 }
 
