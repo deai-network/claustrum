@@ -80,7 +80,12 @@ at most 2,000,000 entries. Absolute paths and `..` are refused.
   `no-room`, `disk-full` or `failed`; the archive is right all the same.
 
 The last line comes before the archive's end is written. So what follows it on the same
-way is `tar`'s, and a command that ended without such a line has failed.
+way is `tar`'s, and a command that ended without such a line has failed. The exit code
+says the same as the line: 0 after an `end`, else 3 or 4 with a `failed`. So a laying is good
+when there is an `end` and the whole pipe, `tar` too, ended with 0: all members are out
+before the `end`, but whether the archive's last block arrived only its reader sees. GNU
+`tar` and BusyBox refuse an archive that is cut there. Whoever writes the archive into a file
+has to read that file to its end before it counts.
 
 The archive is a GNU tar in a gzip stream that isn't packed: folders with u+rwx and links,
 by their paths; files, those of the cache first; hard links; the folders once more with
